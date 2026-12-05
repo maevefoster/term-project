@@ -172,7 +172,7 @@ A basic `imu_proc` reads the MPU-6050 and reports raw values. It has no filter, 
 - Setup is then verified: after a 100 ms wait, `PWR_MGMT_1` must read back `0x01` and one burst must contain non-zero data. If not, the sensor stays ABSENT (`op=verify_awake` or `op=verify_zero_data`) and setup is retried on the normal schedule. A chip that reset during setup acknowledges writes but sleeps and returns zeros.
 - One 14-byte `I2C_RDWR` burst from `ACCEL_XOUT_H` every 10 ms, on `clock_nanosleep` `ABSTIME` deadlines. After an overrun the loop continues from the current time. Each sample is timestamped with `CLOCK_MONOTONIC`.
 - Conversion (register map RM-MPU-6000A-00 rev 4.2): 16384 LSB/g, 131 LSB/(°/s), temperature = raw / 340 + 36.53.
-- The console shows the current values at 10 Hz. Without a current reading it shows the status instead.
+- The console shows the current values at 10 Hz. Without a current reading it shows the status instead. Only when stdout is a terminal: under systemd stdout is the journal, which got a new line for every update (about 860,000 a day) until this was changed.
 
 ### Absent handling
 5 consecutive read errors close the bus and log `IMU_ABSENT` once. Setup is retried after 1, 2, 4, then every 5 s. The 5 s cap keeps replug recovery inside the 10 s target. Permission errors on the device are `IMU_FATAL`: the process exits 1. An all-zero burst counts as a failed read, because a chip that resets after setup keeps answering on the bus but returns only zeros. This extends the M2 trigger, which lists I2C errors only; such a record shows `i2c_err=5 op=all_zero_burst errno=0`, and those reads are included in the `i2c_errors` counts. Data frozen at non-zero values is not detected.
@@ -199,6 +199,8 @@ Sent to hub as EVENTs and written by hub in the M3 log format above (see Step 1)
 - One `SOCK_SEQPACKET` Unix socket per source: `<run_dir>/imu.sock` and `<run_dir>/cam.sock`. `run_dir` defaults to `/run/posture` (`--run-dir` overrides, on all three programs). The socket a message arrives on identifies the sender.
 - For runs started by hand: `sudo mkdir -p /run/posture && sudo chown $USER /run/posture` once per boot (`/run` is cleared at reboot). Under systemd (Step 2) the unit creates it.
 - hub listens; at startup it removes a leftover socket file from an earlier run, never any other kind of file. A new connection from a source replaces the old one, so a restarted sensor process just reconnects.
+- Only one hub at a time: hub takes an `flock` on `<run_dir>/hub.lock` before touching the sockets and exits with `HUB_FATAL ... reason=another_hub_running` if another hub holds it. The kernel releases the lock when its holder dies, even by SIGKILL. Before this, a hub started by hand next to the service took over the socket files, and processes that reconnected were silently split between two logs (Pi test, 2026-12-05).
+- While hub is not running, or is being killed by the watchdog, the supervisor holds its events in its queue instead of sending them: a paused hub still accepts messages into its socket buffer and then loses them when it is killed (the hub watchdog test lost its `SUP_WATCHDOG` record this way).
 - Senders (`src/common/ipc_client.c`) connect lazily, retry at most once per second, and send with `MSG_DONTWAIT | MSG_NOSIGNAL`. A message that can't be sent (hub busy, down or restarting) is dropped and counted (`ipc_dropped` in `HEALTH`/`*_STOP`); its `seq` is still used, so hub counts the gap. Every event is also printed to the sender's stderr (the journal under systemd), so events are not lost while hub is down.
 
 ### Messages (`src/common/msg.h`, `MSG_VERSION` 3)
@@ -248,7 +250,7 @@ Hub's event timestamps are when hub wrote them; the sender's own time is in the 
 - `--no-watchdog` turns hang detection off. Programs started without the supervisor have no `POSTURE_HEARTBEAT_FD` and don't send heartbeats; `*_START` records show `heartbeat=on|off`.
 
 ### Stopping
-SIGTERM or SIGINT → SIGTERM to all children, `SIGKILL` to any still running after **3 s** (team decision), exit once all are reaped. No orphans.
+SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running after **3 s** (team decision). Once both are gone, `SUP_STOP` is sent, then SIGTERM to hub, again with `SIGKILL` after 3 s. Hub reads what is still queued before its `HUB_STOP`, so every `*_STOP`, `SUP_CHILD_EXIT ... cause=stop` and `SUP_STOP` reaches the log. The supervisor exits once all are reaped. No orphans. Each child runs in its own process group, so Ctrl-C in the supervisor's terminal reaches only the supervisor (before this, Ctrl-C hit all four at once and hub exited before the others' stop records arrived; first Pi test, 2026-12-05).
 
 ### Supervisor events
 - `SUP_START`, `SUP_CHILD_START`, `SUP_CHILD_EXIT` (exit or signal, `cause=exit|watchdog|stop`, run time), `SUP_RESTART` (restart number, delay, consecutive failures), `SUP_WATCHDOG` (silence, whether a first heartbeat ever came), `SUP_STOPPING`, `SUP_STOP_KILL`, `SUP_STOP`, `SUP_ERROR`.

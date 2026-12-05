@@ -10,12 +10,14 @@
  */
 #define _GNU_SOURCE /* accept4 */
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/file.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -65,6 +67,7 @@ struct hub {
     struct applog log;
     struct heartbeat hb;
     int epfd, tfd, sfd;
+    int lock_fd; /* <run_dir>/hub.lock, held while running */
     struct hub_link links[HUB_NLINKS];
     enum hub_mode mode;
     uint64_t mode_changes;
@@ -80,8 +83,34 @@ static int epoll_add(int epfd, int fd, uint32_t tag)
     return epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
 }
 
+/* Only one hub may own the sockets: a second hub would remove the first
+ * one's socket files and silently split the processes between two logs.
+ * An flock on <run_dir>/hub.lock is released by the kernel when its holder
+ * dies, even by SIGKILL, and checking it doesn't disturb the running hub.
+ * Returns the lock fd (kept open for the hub's lifetime) or -1. */
+static int take_hub_lock(const char *run_dir, char *path, size_t cap)
+{
+    int n = snprintf(path, cap, "%s/hub.lock", run_dir);
+    int fd, saved;
+
+    if (n < 0 || (size_t)n >= cap) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0640);
+    if (fd < 0)
+        return -1;
+    if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+}
+
 /* Binds <run_dir>/<sock_name>, removing a leftover socket from an earlier
- * run but never any other kind of file. */
+ * run but never any other kind of file. Call only while holding hub.lock. */
 static int listen_on(struct hub_link *l, const char *run_dir)
 {
     struct sockaddr_un addr;
@@ -324,7 +353,9 @@ static void close_all(struct hub *h)
         close(h->tfd);
     if (h->epfd >= 0)
         close(h->epfd);
-    h->sfd = h->tfd = h->epfd = -1;
+    if (h->lock_fd >= 0)
+        close(h->lock_fd); /* releases hub.lock (after the sockets are gone) */
+    h->sfd = h->tfd = h->epfd = h->lock_fd = -1;
 }
 
 static void usage(const char *argv0)
@@ -351,7 +382,7 @@ int main(int argc, char **argv)
     int opt;
 
     memset(&h, 0, sizeof h);
-    h.epfd = h.tfd = h.sfd = -1;
+    h.epfd = h.tfd = h.sfd = h.lock_fd = -1;
     h.mode = HUB_MODE_NO_SENSORS;
     h.links[MSG_SRC_IMU] = (struct hub_link){ .sock_name = "imu.sock", .proc = "imu_proc",
                                               .label = "imu", .src = MSG_SRC_IMU,
@@ -393,6 +424,24 @@ int main(int argc, char **argv)
         applog_write(&h.log, "HUB_FATAL", "op=mkdir run_dir=%s errno=%d", run_dir, errno);
         applog_close(&h.log);
         return 1;
+    }
+    {
+        char lock_path[IPC_PATH_MAX + 16];
+
+        h.lock_fd = take_hub_lock(run_dir, lock_path, sizeof lock_path);
+        if (h.lock_fd < 0) {
+            int err = errno;
+
+            if (err == EWOULDBLOCK)
+                fprintf(stderr, "hub: another hub is already running (it holds %s); "
+                                "not starting\n", lock_path);
+            else
+                fprintf(stderr, "hub: cannot lock %s: %s\n", lock_path, strerror(err));
+            applog_write(&h.log, "HUB_FATAL", "op=lock path=%s errno=%d reason=%s", lock_path,
+                         err, err == EWOULDBLOCK ? "another_hub_running" : "lock_failed");
+            applog_close(&h.log);
+            return 1;
+        }
     }
 
     h.epfd = epoll_create1(EPOLL_CLOEXEC);
@@ -465,6 +514,11 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Log whatever is still queued (the supervisor sends SUP_STOP just
+     * before stopping hub) before writing the last record. */
+    for (int i = 0; i < HUB_NLINKS; i++)
+        if (h.links[i].fd >= 0)
+            read_conn(&h, i);
     applog_write(&h.log, "HUB_STOP", "reason=%s mode=%s mode_changes=%llu log_failures=%lu",
                  exit_code ? "fatal" : "signal", hub_mode_name(h.mode),
                  (unsigned long long)h.mode_changes, h.log.write_failures);

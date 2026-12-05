@@ -222,3 +222,64 @@ Same setup: started by hand, camera disconnected on purpose. All three programs 
 
 **Not done:** mode `OK` and the camera unplug/replug (need the camera), the 10-minute unplug, and a measured
 replug-to-recovery time.
+
+## Step 2 supervisor and systemd checks (2026-12-05, live, IMU only)
+
+**Live runs on the Pi, not replay.** Camera disconnected on purpose throughout, so cam_proc reported ABSENT. Section A:
+supervisor started by hand from `build/` (log `./posture.log`). Section B: systemd service from `/usr/local/lib/posture-coach`
+(log `/var/lib/posture/posture.log`). Build: commit 56fc5c1. Times are `CLOCK_MONOTONIC` seconds: the first field of
+each line, or the `mono=` field of supervisor records. These are single runs of each check, not the 10 random-time
+kill trials of the evaluation plan (those come with the kill-trial script and its logged kill times).
+
+| Check | Result |
+|---|---|
+| Startup | `SUP_START ... watchdog=on`, three `SUP_CHILD_START`, every `*_START heartbeat=on`. |
+| Steady run | No watchdog kills; cam_proc stayed ABSENT and was not restarted. |
+| Crash (`kill -9`) | Restarted after the 1 s backoff and working again within 1.0-1.2 s (table below). Exit seen at once. |
+| Hang (`kill -STOP`) | Watchdog fired after 3.02-3.10 s of silence; working again about 1.2 s later (table below). |
+| IMU fully unplugged | `IMU_ABSENT` 129004.493, hub NO_SENSORS 0.05 s later; no watchdog kill or restart of imu_proc; reconnected after 12.1 s down. |
+| Backoff | Quick repeated kills of imu_proc: delays 1000, 2000, 4000, 8000 ms (`consecutive` 1-4); after 61 s of running, 1000 ms again. |
+| Clean stop, by hand (Ctrl-C) | No orphans (`pgrep` empty), but only `HUB_STOP` reached the log: Ctrl-C reached all four processes at once. Fixed after this test (see below). |
+| Service running | Active with 4 processes; `IMU_OPEN` works under the hardening (no permission errors); 612 `IMU_DATA` and 311 `CAM_DATA` per minute. |
+| Supervisor killed (`systemctl kill -s KILL --kill-whom=main`) | Whole set back 1.27 s later (systemd `RestartSec=1`); `ps` showed exactly one new set, all children of the new supervisor. The old children logged nothing (systemd SIGKILLs them). |
+| `systemctl stop` | `SUP_STOPPING`, cam_proc exit and `CAM_STOP`, `HUB_STOP`; but no `IMU_STOP`, no hub/imu `SUP_CHILD_EXIT`, no `SUP_STOP`: hub stopped together with the sensors. Fixed after this test. |
+| Reboot | Service active again without action; `SUP_START mono=9.50`, about 9.5 s after boot. |
+
+**Crash recovery (single kills, section A):**
+
+| Child | Exit seen (`mono`) | Restarted | Working again | Exit to working |
+|---|---|---|---|---|
+| imu_proc | 128932.661 | 128933.737 | `IMU_OPEN` 128933.844 | 1.18 s (hub mode back 1.78 s) |
+| cam_proc | 128952.616 | 128953.637 | `CAM_ABSENT` 128953.639 (camera unplugged) | 1.02 s |
+| hub | 128962.495 | 128963.537 | `HUB_START` 128963.539 | 1.04 s (sensors back 2.04 s) |
+
+When `imu_proc` was killed during the backoff check, `SUP_RESTART` was logged at 22:19:25.473 UTC and the shell's
+`kill` returned at 15:19:25.477 local (UTC-7): the exit is seen within milliseconds. The kill time itself is not logged
+by these tools, so "detection" here means kill to `SUP_CHILD_EXIT`, observed but not timed precisely.
+
+**Hang recovery (`kill -STOP`):**
+
+| Child | Watchdog (`mono`) | `silent_ms` | Restarted | Working again |
+|---|---|---|---|---|
+| cam_proc (section A) | 128990.737 | 3098 | +2.10 s (2 s delay: second failure within 60 s) | `CAM_ABSENT` at once |
+| imu_proc (section B) | 591.764 | 3020 | +1.10 s | `IMU_OPEN` +1.21 s |
+| hub (section B) | about 611.66 | not logged | `HUB_START` 612.765 (+1.10 s) | `HUB_START` |
+
+The hub's own `SUP_WATCHDOG` record was lost: the supervisor sent it into the paused hub's socket buffer just before
+killing it. `SUP_CHILD_EXIT ... cause=watchdog` (mono 611.665) did reach the new hub.
+
+**Also found:** a hub started by hand next to the service took over the socket files, and a restarted cam_proc then
+reported to that hub and its log. And imu_proc's 10 Hz console line went to the journal as a new line each time
+(about 860,000 lines a day).
+
+**Fixes made after these tests (not yet re-tested on the Pi):**
+1. Stop order: sensors first, then `SUP_STOP`, then hub; hub reads what is queued before `HUB_STOP`; each child in its
+   own process group so Ctrl-C reaches only the supervisor.
+2. imu_proc prints its console line only when stdout is a terminal.
+3. hub takes an `flock` on `<run_dir>/hub.lock` and refuses to start (`HUB_FATAL ... reason=another_hub_running`) if
+   another hub holds it.
+4. The supervisor holds its events while hub is not running or is being killed, so `SUP_WATCHDOG` for hub reaches the
+   new hub.
+
+**Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, the hand-run
+and `systemctl stop` checks again with the fixes, and anything needing the camera.

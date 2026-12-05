@@ -1,5 +1,8 @@
 /* supervisor: starts hub, imu_proc and cam_proc, restarts them when they
- * exit or stop sending heartbeats, and stops them all cleanly on SIGTERM.
+ * exit or stop sending heartbeats, and stops them on SIGTERM or SIGINT:
+ * sensors first (3 s, then SIGKILL), then hub (3 s, then SIGKILL), so every
+ * stop record reaches the log. Each child has its own process group, so
+ * Ctrl-C in the supervisor's terminal reaches only the supervisor.
  * systemd keeps the supervisor itself running (Step 2).
  *
  * - Crash: SIGCHLD -> waitpid -> log exit status -> restart after a backoff
@@ -75,9 +78,13 @@ struct sup {
     unsigned q_head, q_len;
     uint64_t q_dropped;
 
+    /* Stopping runs in two phases: sensors first, then hub, so the sensors'
+     * *_STOP records and the supervisor's own records still reach the log. */
     int stopping;
+    int hub_term_sent;      /* phase 2: sensors gone, hub told to stop */
     int64_t stop_deadline_ns;
-    int killed_on_stop;
+    int killed_on_stop;     /* SIGKILL already sent in the current phase */
+    int fatal;              /* stopping because of an internal error */
 };
 
 /* Supervisor events carry their own CLOCK_MONOTONIC time in the body, since
@@ -87,6 +94,13 @@ static void sup_event(struct sup *s, const char *name, const char *fmt, ...)
 
 static void flush_queue(struct sup *s)
 {
+    const struct child *hub = &s->kids[0];
+
+    /* Hold events while hub isn't running or is being killed: a paused or
+     * dying hub still accepts messages into its socket buffer and then loses
+     * them. The new hub gets them all. */
+    if (hub->pid <= 0 || hub->watchdog_killed)
+        return;
     while (s->q_len > 0 && ipc_client_ready(&s->ipc)) {
         struct msg_event *e = &s->queue[s->q_head];
 
@@ -175,6 +189,10 @@ static void exec_child(const struct sup *s, const struct child *c, int hb_wfd)
     sigprocmask(SIG_SETMASK, &none, NULL);
     signal(SIGPIPE, SIG_DFL);
 
+    /* Own process group: Ctrl-C in the supervisor's terminal reaches only
+     * the supervisor, which then stops the children in order. */
+    (void)setpgid(0, 0);
+
     if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || getppid() != s->self)
         _exit(126); /* supervisor already gone */
 
@@ -236,6 +254,9 @@ static void spawn(struct sup *s, struct child *c, int64_t now)
     if (pid == 0)
         exec_child(s, c, p[1]);
 
+    /* Also from this side, so the group exists before any signal is sent;
+     * fails harmlessly if the child has already done it and exec'd. */
+    (void)setpgid(pid, pid);
     close(p[1]);
     if (fcntl(p[0], F_SETFL, O_NONBLOCK) < 0 ||
         epoll_add(s->epfd, p[0], TAG_HB | (uint32_t)(c - s->kids)) < 0) {
@@ -303,34 +324,79 @@ static void read_heartbeat(struct sup *s, struct child *c)
         close_hb(s, c); /* child closed fd 3 or exited; waitpid reports which */
 }
 
+/* Phase 1: SIGTERM to the sensors only; hub keeps running to log their exit. */
 static void begin_stop(struct sup *s, int64_t now)
 {
     s->stopping = 1;
     s->stop_deadline_ns = now + SUP_STOP_GRACE_NS;
-    sup_event(s, "SUP_STOPPING", "grace_ms=%lld", (long long)(SUP_STOP_GRACE_NS / NS_PER_MS));
-    for (int i = 0; i < NCHILD; i++) {
+    sup_event(s, "SUP_STOPPING", "grace_ms=%lld order=sensors,hub",
+              (long long)(SUP_STOP_GRACE_NS / NS_PER_MS));
+    for (int i = 0; i < NCHILD; i++)
         s->kids[i].start_at_ns = -1;
+    for (int i = 1; i < NCHILD; i++)
         if (s->kids[i].pid > 0)
             kill(s->kids[i].pid, SIGTERM);
+}
+
+static void kill_running(struct sup *s, int first, int last)
+{
+    for (int i = first; i <= last; i++)
+        if (s->kids[i].pid > 0) {
+            sup_event(s, "SUP_STOP_KILL", "child=%s pid=%d", s->kids[i].name,
+                      (int)s->kids[i].pid);
+            kill(s->kids[i].pid, SIGKILL);
+        }
+}
+
+/* Returns 1 once stopping has finished. */
+static int stop_tick(struct sup *s, int64_t now)
+{
+    struct child *hub = &s->kids[0];
+
+    if (!s->hub_term_sent) {
+        int sensors = (s->kids[1].pid > 0) + (s->kids[2].pid > 0);
+
+        if (sensors > 0) {
+            if (!s->killed_on_stop && now >= s->stop_deadline_ns) {
+                s->killed_on_stop = 1;
+                kill_running(s, 1, NCHILD - 1);
+            }
+            return 0;
+        }
+        /* Phase 2: the last record hub logs, then hub itself. */
+        sup_event(s, "SUP_STOP", "reason=%s restarts=%u/%u/%u events_dropped=%llu",
+                  s->fatal ? "fatal" : "signal", s->kids[0].restarts, s->kids[1].restarts,
+                  s->kids[2].restarts, (unsigned long long)s->q_dropped);
+        s->hub_term_sent = 1;
+        s->killed_on_stop = 0;
+        s->stop_deadline_ns = now + SUP_STOP_GRACE_NS;
+        if (hub->pid > 0)
+            kill(hub->pid, SIGTERM);
     }
+    if (hub->pid <= 0)
+        return 1;
+    if (!s->killed_on_stop && now >= s->stop_deadline_ns) {
+        s->killed_on_stop = 1;
+        kill_running(s, 0, 0);
+    }
+    return 0;
 }
 
 /* Returns 1 once stopping has finished. */
 static int on_tick(struct sup *s, int64_t now)
 {
-    int running = 0;
-
     for (int i = 0; i < NCHILD; i++) {
         struct child *c = &s->kids[i];
 
         if (c->pid > 0) {
-            running++;
             if (s->watchdog && !s->stopping && !c->watchdog_killed &&
                 now > sup_watchdog_deadline(c->started_ns, c->got_hb, c->last_hb_ns)) {
                 int64_t silent = now - (c->got_hb ? c->last_hb_ns : c->started_ns);
 
                 c->watchdog_killed = 1;
                 kill(c->pid, SIGKILL);
+                if (c == &s->kids[0])
+                    ipc_client_close(&s->ipc); /* don't send into the dying hub */
                 sup_event(s, "SUP_WATCHDOG", "child=%s pid=%d silent_ms=%lld first_hb=%s",
                           c->name, (int)c->pid, (long long)(silent / NS_PER_MS),
                           c->got_hb ? "yes" : "no");
@@ -340,21 +406,8 @@ static int on_tick(struct sup *s, int64_t now)
         }
     }
 
-    if (s->stopping) {
-        if (running == 0)
-            return 1;
-        if (!s->killed_on_stop && now >= s->stop_deadline_ns) {
-            s->killed_on_stop = 1;
-            for (int i = 0; i < NCHILD; i++)
-                if (s->kids[i].pid > 0) {
-                    sup_event(s, "SUP_STOP_KILL", "child=%s pid=%d", s->kids[i].name,
-                              (int)s->kids[i].pid);
-                    kill(s->kids[i].pid, SIGKILL);
-                }
-        }
-    }
     flush_queue(s);
-    return 0;
+    return s->stopping ? stop_tick(s, now) : 0;
 }
 
 /* Directory of this executable, so children are found next to it. */
@@ -512,6 +565,7 @@ int main(int argc, char **argv)
                 continue;
             fprintf(stderr, "supervisor: epoll_wait: %s\n", strerror(errno));
             exit_code = 1;
+            s.fatal = 1;
             begin_stop(&s, mono_ns());
             /* Fall back to polling the tick by hand. */
             while (!on_tick(&s, mono_ns())) {
@@ -550,9 +604,8 @@ int main(int argc, char **argv)
         }
     }
 
-    sup_event(&s, "SUP_STOP", "reason=%s restarts=%u/%u/%u events_dropped=%llu",
-              exit_code ? "fatal" : "signal", s.kids[0].restarts, s.kids[1].restarts,
-              s.kids[2].restarts, (unsigned long long)s.q_dropped);
+    /* SUP_STOP was sent before hub was stopped (stop_tick). */
+    fprintf(stderr, "supervisor: stopped\n");
     ipc_client_close(&s.ipc);
     close(s.tfd);
     close(s.sfd);

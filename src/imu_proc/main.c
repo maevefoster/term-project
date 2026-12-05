@@ -180,9 +180,11 @@ static void send_data(struct imu_ctx *c)
     ipc_send(&c->ipc, &m.h, sizeof m);
 }
 
-static void show_console(const struct imu_ctx *c, int tty)
+/* One line, rewritten in place. Terminal only: under systemd stdout is the
+ * journal, where 10 lines a second would be about 860,000 lines a day. */
+static void show_console(const struct imu_ctx *c)
 {
-    const char *end = tty ? "\033[K\r" : "\n";
+    const char *end = "\033[K\r";
 
     if (c->have_last)
         printf("accel[g] %+7.3f %+7.3f %+7.3f  gyro[dps] %+8.2f %+8.2f %+8.2f  temp %5.1fC%s",
@@ -333,7 +335,8 @@ int main(int argc, char **argv)
         if (++report_tick >= IMU_REPORT_DIV) {
             report_tick = 0;
             send_data(&c);
-            show_console(&c, tty);
+            if (tty)
+                show_console(&c);
         }
 
         now = mono_ns();
