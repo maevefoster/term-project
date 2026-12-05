@@ -29,7 +29,7 @@
 ### IMU (`imu_proc`, mechanism C)
 
 - MPU-6050 on `/dev/i2c-1`, expected address `0x68`, **100 kHz I2C** and approximately 1 m twisted-pair cable; verify device path, address, wiring, and bus speed on the actual Pi. The INT pin is not used.
-- Run the IMU sampling thread at **100 Hz (10 ms period)** under `SCHED_FIFO` for the mechanism-C configuration; output pitch to hub at **10 Hz**. Timestamp actual sample times with `CLOCK_MONOTONIC`; integrate using **measured elapsed time**, not an assumed 10 ms. Do not let blocking I/O or logging hold the real-time sampler indefinitely. Design and document an appropriate finite RT priority, privilege/fallback behavior, and thread lifecycle; don't invent measurements.
+- Run the IMU sampling thread at **100 Hz (10 ms period)** under `SCHED_FIFO` for the mechanism-C configuration; output pitch to hub at **10 Hz**. Timestamp actual sample times with `CLOCK_MONOTONIC`; integrate using **measured elapsed time**, not an assumed 10 ms. Do not let blocking I/O or logging hold the real-time sampler indefinitely. The RT priority is **80** (`SCHED_FIFO`), as in the M2 architecture diagram; confirmed by the team on 2026-12-05. Design and document the privilege/fallback behavior and thread lifecycle; don't invent measurements.
 - After **5 consecutive I2C read errors**, report `ABSENT`, keep trying with bounded/backed-off retries, and let hub use camera-only DEGRADED mode. Do not fork/restart solely because I2C is unplugged.
 - If the camera consistently indicates good posture while IMU pitch remains offset for **60 s**, the design calls for IMU baseline re-zeroing and an offset log. Guard this against unreliable camera markers; do not silently substitute a different recalibration rule.
 
@@ -93,4 +93,4 @@ Replay fixtures are supplemental; **label every replay run explicitly**. The **4
 
 ## 8. Open decisions — do not silently resolve
 
-The M2 design does **not** provide numeric posture-angle thresholds, marker color/HSV ranges, an IMU `SCHED_FIFO` priority, exact retry backoff beyond named cases, log retention byte caps, or the precise rule for excluding cooldown/hysteresis time from alert-latency measurement. Propose explicit options and tests, then let the team choose and document them in `DESIGN.md` before implementation.
+The M2 design does **not** provide numeric posture-angle thresholds, marker color/HSV ranges, exact retry backoff beyond named cases, log retention byte caps, or the precise rule for excluding cooldown/hysteresis time from alert-latency measurement. Propose explicit options and tests, then let the team choose and document them in `DESIGN.md` before implementation.

@@ -162,7 +162,7 @@ A basic `imu_proc` reads the MPU-6050 and reports raw values. It has no filter, 
 | # | Deviation | M2 design | Reverts when |
 |---|---|---|---|
 | 1 | ~~`imu_proc` writes its own log, `./imu.log`~~ **Reverted in Step 1:** events go to hub | Only `hub` persists application logs | done |
-| 2 | Default scheduler | `SCHED_FIFO`, priority 80 | mechanism C work starts |
+| 2 | Default scheduler | `SCHED_FIFO`, priority 80 (confirmed by the team 2026-12-05) | mechanism C work (Step 3) |
 | 3 | No pitch; converted accel, gyro and temperature only | Complementary filter gives pitch | Maeve implements the filter |
 | 4 | No IPC, no supervisor. Started by hand | UDS to hub at 10 Hz, 1 Hz heartbeat | mechanism E integration |
 
