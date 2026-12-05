@@ -8,6 +8,7 @@
 #                        start build/hub first or its events only go to stderr)
 #   make camdebug        build build/cam_debug, the live marker debug viewer (Pi desktop, SDL2)
 #   make boundarycheck   grep src/ for network, model and image-writing APIs
+#   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
 #   make deploy PI=pi@<host>
 #   sudo make install    copy built binaries to $(LIBDIR) and install the systemd unit (Pi)
 #   sudo make uninstall  stop/disable the service, remove unit and binaries (keeps logs)
@@ -29,13 +30,15 @@ IPC_SRC    := src/common/msg.c src/common/ipc_client.c
 HB_SRC     := src/common/heartbeat.c
 CAM_SRC    := src/cam_proc/main.c src/cam_proc/v4l2_cap.c src/cam_proc/frame_stats.c \
               src/cam_proc/markers.c src/cam_proc/posture_detect.c
-IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c
+IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c \
+              src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c
 HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/common/msg.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
               $(BUILD)/test_mpu6050 $(BUILD)/test_msg $(BUILD)/test_hub_state $(BUILD)/test_ipc \
               $(BUILD)/test_sup_policy $(BUILD)/test_heartbeat \
-              $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest
+              $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
+              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
@@ -70,7 +73,13 @@ $(BUILD)/cam_proc: $(call obj,$(CAM_SRC) $(IPC_SRC) $(HB_SRC))
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
 
 $(BUILD)/imu_proc: $(call obj,$(IMU_SRC) $(IPC_SRC) $(HB_SRC))
-	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -pthread -lm -o $@
+
+$(BUILD)/test_imu_ring: $(call obj,tests/test_imu_ring.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -pthread -o $@
+
+$(BUILD)/test_rt_stats: $(call obj,tests/test_rt_stats.c src/imu_proc/rt_stats.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/test_msg: $(call obj,tests/test_msg.c src/common/msg.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
@@ -105,6 +114,7 @@ $(BUILD)/test_posture_detect: $(call obj,tests/test_posture_detect.c src/cam_pro
 
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
+	@echo "== tools/jitter_stats.py --self-test"; python3 tools/jitter_stats.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
@@ -169,7 +179,14 @@ uninstall:
 	rm -rf $(LIBDIR)
 	systemctl daemon-reload
 
-soakcheck jitterbench:
+# Mechanism C experiment (Pi, service stopped): default scheduler vs
+# SCHED_FIFO 80, idle and under stress-ng, BENCH_SECS each (default 30 min,
+# so about 2 hours). Quick check: make jitterbench BENCH_SECS=60
+BENCH_SECS ?= 1800
+jitterbench: $(BUILD)/imu_proc
+	sudo SECS=$(BENCH_SECS) BIN=./$(BUILD)/imu_proc bash tools/jitterbench.sh
+
+soakcheck:
 	@echo "$@: not implemented in M3"; exit 1
 
 clean:

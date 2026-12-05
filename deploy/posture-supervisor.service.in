@@ -29,6 +29,10 @@ RestartSec=1
 KillMode=mixed
 # Longer than the supervisor's own 3 s stop grace period.
 TimeoutStopSec=10
+# imu_proc's sampler thread runs SCHED_FIFO priority 80 (mechanism C) and
+# locks its memory; without these it falls back (IMU_RT_FALLBACK).
+LimitRTPRIO=80
+LimitMEMLOCK=64M
 
 # Hardening. The product is offline: only Unix sockets, no IP traffic.
 NoNewPrivileges=yes

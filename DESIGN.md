@@ -162,7 +162,7 @@ A basic `imu_proc` reads the MPU-6050 and reports raw values. It has no filter, 
 | # | Deviation | M2 design | Reverts when |
 |---|---|---|---|
 | 1 | ~~`imu_proc` writes its own log, `./imu.log`~~ **Reverted in Step 1:** events go to hub | Only `hub` persists application logs | done |
-| 2 | Default scheduler | `SCHED_FIFO`, priority 80 (confirmed by the team 2026-12-05) | mechanism C work (Step 3) |
+| 2 | ~~Default scheduler~~ **Reverted in Step 3:** sampler thread at `SCHED_FIFO` 80 | `SCHED_FIFO`, priority 80 (confirmed by the team 2026-12-05) | done |
 | 3 | No pitch; converted accel, gyro and temperature only | Complementary filter gives pitch | Maeve implements the filter |
 | 4 | No IPC, no supervisor. Started by hand | UDS to hub at 10 Hz, 1 Hz heartbeat | mechanism E integration |
 
@@ -266,4 +266,31 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - `RuntimeDirectory=posture` creates `/run/posture` for the sockets; `StateDirectory=posture` creates `/var/lib/posture` for the log; both owned by the service user, mode 0750. `SupplementaryGroups=i2c video` for `/dev/i2c-1` and `/dev/video0`.
 - `KillMode=mixed`: `systemctl stop` sends SIGTERM to the supervisor only, which stops the children in its own way (3 s grace) so their `*_STOP` records reach the log; systemd SIGKILLs anything left after `TimeoutStopSec=10`. If the supervisor itself dies, its children get SIGTERM through `PR_SET_PDEATHSIG` and systemd restarts the whole set after 1 s.
 - Hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, and `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`, which make the offline requirement enforced rather than just followed.
-- Still to add with mechanism C (Step 3): a real-time priority limit (`LimitRTPRIO=`) so `imu_proc` can use `SCHED_FIFO` under the service.
+- `LimitRTPRIO=80` and `LimitMEMLOCK=64M` (Step 3) let `imu_proc`'s sampler use `SCHED_FIFO` 80 and lock its memory under the service.
+
+## Step 3: SCHED_FIFO sampler and the jitter benchmark (mechanism C)
+
+### Threads in imu_proc
+- **Sampler** (`src/imu_proc/sampler.c`): one pthread at `SCHED_FIFO` priority **80** (M2 diagram, team-confirmed 2026-12-05). Every 10 ms on a fixed `CLOCK_MONOTONIC` grid it sleeps with `clock_nanosleep` `ABSTIME`, does one I2C burst read and pushes a record (scheduled deadline, wake time, read-done time, raw values) into a lock-free single-producer/single-consumer ring of 512 records (`imu_ring.h`). It owns the device: open, wake check, 5-failures-then-ABSENT, and the 1/2/4/5 s retries, all reported as ring records. It never logs, prints, allocates or sends. It starts with all signals blocked and a pre-touched stack.
+- **Main thread** (default scheduler): every 20 ms drains the ring; feeds each sample to the filter; turns status records into `IMU_ABSENT`/`IMU_OPEN`/`IMU_RECONNECTED`/`IMU_FATAL` events; sends `IMU_DATA` and updates the console at 10 Hz; logs `IMU_SUMMARY` every 10 s and `HEALTH` hourly.
+- **Heartbeat:** sent only if the sampler's wake-up counter moved since the last heartbeat, so a sampler stuck in an I2C call stops it and the supervisor restarts the process. An ABSENT sampler keeps waking every 10 ms and keeps the heartbeat going.
+- **Fixed grid:** after an overrun the sampler does not shift its grid; a slot it is already 10 ms or more late for is skipped and counted as missed (reported with the next sample). A reconnect starts a fresh grid.
+- **Memory:** `mlockall(MCL_CURRENT | MCL_FUTURE)` before the sampler starts; if not permitted, the process runs unlocked (`mlock_errno` in `IMU_START`).
+- **No permission for SCHED_FIFO** (`EPERM`): the sampler runs under the default scheduler and `IMU_RT_FALLBACK wanted=fifo:80 got=other errno=` is logged. `IMU_START` reports `sched=fifo:80` or `sched=other`; `--sched other` forces the default scheduler for the comparison.
+- **Filter seam** (`imu_filter.c`, student-written, empty for now): called once per sample, in order, from the main thread with the measured time since the previous sample. `IMU_DATA` carries `pitch_valid=1` once the filter sets `valid`.
+
+### Timing definitions (team decision, 2026-12-05)
+Shared by `rt_stats.c` (live) and `tools/jitter_stats.py` (benchmark files):
+- interval: time between consecutive wake-ups; **jitter**: |interval − 10 ms|, reported as p99 (target ≤ 1 ms).
+- wake latency: wake time − scheduled deadline; **late**: latency > 1 ms.
+- **gap**: interval > 20 ms (target: none).
+- **deadline miss**: a 10 ms slot skipped because the sampler was 10 ms or more past its deadline; miss % = missed / (wake-ups + missed) (target < 0.01 %).
+- Percentiles are nearest-rank.
+
+`IMU_SUMMARY` adds `iv_p50_ms iv_p99_ms iv_max_ms jit_p99_ms lat_max_ms late missed ring_drops` for each 10 s window; `HEALTH` and `IMU_STOP` add `missed_total`.
+
+### Benchmark (`make jitterbench`)
+- `imu_proc --bench FILE --bench-secs N --bench-label TEXT [--sched fifo|other]` records every wake-up (deadline, wake, done, missed, ok) in a buffer allocated before sampling (about 24 bytes per record; 30 min ≈ 4.3 MB) and writes it as CSV only at exit. These files are benchmark output in `bench/`, not the application log.
+- `tools/jitterbench.sh` (run by `make jitterbench`, on the Pi, as root via sudo so both schedulers run with the same privileges, service stopped so nothing else uses the I2C bus) runs four configurations of `BENCH_SECS` (default 1800 s) each: default scheduler and FIFO, idle and under `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M`, then prints the comparison with `tools/jitter_stats.py`.
+- **Deviation:** the design's load is camera + `stress-ng`. While the camera is unplugged the load is `stress-ng` only; the loaded runs are to be repeated with the camera.
+- No CPU pinning (team decision); a pinned FIFO run is optional extra evidence.

@@ -1,36 +1,49 @@
-/* imu_proc (basic): reads the MPU-6050 at 100 Hz, shows the current values
- * on the console, sends IMU_DATA to hub at 10 Hz and reports status and
- * summaries to hub as EVENTs (hub writes the log; each event is also printed
- * to stderr).
+/* imu_proc: MPU-6050 sampling for posture-coach (mechanism C).
  *
- * Runs under the default scheduler for now; SCHED_FIFO and the
- * complementary filter come later, so IMU_DATA carries pitch_valid=0. After
- * 5 consecutive failed reads (I2C errors or all-zero data) the sensor is
- * reported ABSENT and retried with a backoff; the process never exits for a
- * missing sensor or a missing hub.
+ * Two threads:
+ * - The sampler (sampler.c), SCHED_FIFO priority 80: reads the sensor every
+ *   10 ms on a fixed CLOCK_MONOTONIC grid, owns the device and its
+ *   absent/retry handling, and pushes timestamped records into a lock-free
+ *   ring. It never logs, prints, allocates or sends.
+ * - This main thread, default scheduler: every 20 ms it drains the ring,
+ *   feeds each sample to the (student-written) filter with the measured dt,
+ *   turns status records into EVENTs for hub, sends IMU_DATA at 10 Hz, keeps
+ *   the timing statistics for IMU_SUMMARY, and sends the supervisor's
+ *   heartbeat only while the sampler is still making progress.
+ *
+ * Benchmark mode (--bench FILE) also records every wake-up's timestamps in
+ * a buffer allocated up front and writes them as CSV at exit, separate from
+ * the application log (tools/jitter_stats.py, make jitterbench).
+ *
+ * A missing sensor is reported ABSENT and retried with a backoff; the
+ * process never exits for a missing sensor or a missing hub.
  */
 #include <errno.h>
 #include <getopt.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "heartbeat.h"
+#include "imu_filter.h"
+#include "imu_ring.h"
 #include "ipc_client.h"
 #include "mpu6050.h"
 #include "msg.h"
 #include "procstat.h"
+#include "rt_stats.h"
+#include "sampler.h"
 #include "timeutil.h"
 
 #define IMU_DEFAULT_DEV "/dev/i2c-1"
-#define IMU_RATE_HZ     100
-#define IMU_PERIOD_NS   (NS_PER_S / IMU_RATE_HZ)
-#define IMU_REPORT_DIV  10 /* ticks per console update and IMU_DATA: 10 Hz */
-#define IMU_ERR_LIMIT   5  /* consecutive failed reads before ABSENT */
+#define IMU_DRAIN_NS    (20 * NS_PER_MS)  /* main thread wake-up */
+#define IMU_REPORT_NS   (100 * NS_PER_MS) /* console + IMU_DATA: 10 Hz */
 #define IMU_HEALTH_S    3600
 
 /* Placeholder until the team decides (CLAUDE.md section 8). */
@@ -38,34 +51,48 @@
 #define IMU_SUMMARY_S 10
 #endif
 
-/* ABSENT retry delays; the last one repeats. Capped at 5 s so a replugged
- * sensor is back well inside the 10 s recovery target. */
-static const int64_t retry_delay_s[] = { 1, 2, 4, 5 };
-#define IMU_RETRY_STEPS (sizeof retry_delay_s / sizeof retry_delay_s[0])
+struct bench_rec {
+    int64_t deadline_ns, wake_ns, done_ns;
+    uint32_t missed;
+    uint8_t ok;
+};
+
+struct bench {
+    const char *path;  /* NULL: not benchmarking */
+    const char *label;
+    int64_t secs;      /* stop after this long; 0 = until signalled */
+    struct bench_rec *recs;
+    size_t n, cap;
+    uint64_t overflow;
+};
 
 struct imu_ctx {
     struct ipc_client ipc;
-    struct mpu_dev mpu;
+    struct sampler *smp;
     const char *dev_path;
     enum sensor_status status;
-    int64_t absent_since_ns; /* -1 while not absent */
-    int64_t next_retry_ns;
-    size_t retry_step;
-    unsigned err_streak;     /* consecutive failed reads */
+    int fatal;
+
     uint64_t open_failures;  /* since the sensor went absent */
     uint64_t absent_events;
 
     struct mpu_reading last; /* valid only while have_last is set */
-    int64_t last_sample_ns;  /* CLOCK_MONOTONIC right after the read */
+    int64_t last_sample_ns;  /* CLOCK_MONOTONIC of the latest sample (read finished) */
     int have_last;
+    int64_t prev_sample_ns;  /* for the filter's dt; -1 after (re)connect */
+    struct imu_filter filter;
 
     /* Current summary window. */
     int64_t window_start_ns;
     uint64_t window_samples;
     uint64_t window_errors;
+    struct rt_stats rt;
 
     uint64_t samples_total;
     uint64_t errors_total;
+    uint64_t missed_total;
+
+    struct bench bench;
 };
 
 static volatile sig_atomic_t g_stop;
@@ -88,86 +115,88 @@ static int install_signals(void)
     return 0;
 }
 
-static void schedule_retry(struct imu_ctx *c, int64_t now)
+static void bench_add(struct bench *b, const struct imu_rec *r, int ok)
 {
-    c->next_retry_ns = now + retry_delay_s[c->retry_step] * NS_PER_S;
-    if (c->retry_step + 1 < IMU_RETRY_STEPS)
-        c->retry_step++;
-}
-
-static void mark_absent(struct imu_ctx *c, int64_t now)
-{
-    c->status = SENSOR_ABSENT;
-    c->have_last = 0; /* never show or send a stale reading as current */
-    if (c->absent_since_ns >= 0)
-        return; /* already reported; retries are counted, not logged */
-    c->absent_since_ns = now;
-    c->absent_events++;
-    c->open_failures = 0;
-    c->retry_step = 0;
-    ipc_event(&c->ipc, "IMU_ABSENT", "dev=%s i2c_err=%u op=%s errno=%d who_am_i=0x%02x",
-              c->dev_path, c->err_streak, c->mpu.last_op, c->mpu.last_errno,
-              (unsigned)c->mpu.who_am_i);
-}
-
-/* Returns 0 when reading, 1 when absent (retry later), -1 when fatal. */
-static int try_open(struct imu_ctx *c)
-{
-    enum mpu_result r = mpu_open(&c->mpu, c->dev_path, MPU_DEFAULT_ADDR);
-    int64_t now = mono_ns();
-
-    if (r == MPU_GONE) {
-        mark_absent(c, now);
-        c->open_failures++;
-        schedule_retry(c, now);
-        return 1;
-    }
-    if (r != MPU_OK) {
-        ipc_event(&c->ipc, "IMU_FATAL", "dev=%s op=%s errno=%d",
-                  c->dev_path, c->mpu.last_op, c->mpu.last_errno);
-        fprintf(stderr, "imu_proc: %s: %s failed: %s\n", c->dev_path,
-                c->mpu.last_op, strerror(c->mpu.last_errno));
-        return -1;
-    }
-
-    if (c->absent_since_ns >= 0)
-        ipc_event(&c->ipc, "IMU_RECONNECTED", "dev=%s down_ms=%lld open_failures=%llu",
-                  c->dev_path, (long long)((now - c->absent_since_ns) / NS_PER_MS),
-                  (unsigned long long)c->open_failures);
-    ipc_event(&c->ipc, "IMU_OPEN",
-              "dev=%s addr=0x%02x who_am_i=0x%02x accel_fs_g=%d gyro_fs_dps=%d",
-              c->dev_path, (unsigned)MPU_DEFAULT_ADDR, (unsigned)c->mpu.who_am_i,
-              MPU_ACCEL_FS_G, MPU_GYRO_FS_DPS);
-
-    c->status = SENSOR_OK;
-    c->absent_since_ns = -1;
-    c->err_streak = 0;
-    return 0;
-}
-
-static void take_sample(struct imu_ctx *c)
-{
-    struct mpu_raw raw;
-
-    if (mpu_read_raw(&c->mpu, &raw) < 0) {
-        c->window_errors++;
-        c->errors_total++;
-        if (++c->err_streak >= IMU_ERR_LIMIT) {
-            int64_t now = mono_ns();
-
-            mpu_close(&c->mpu);
-            mark_absent(c, now);
-            c->err_streak = 0;
-            schedule_retry(c, now);
-        }
+    if (!b->path)
+        return;
+    if (b->n == b->cap) {
+        b->overflow++;
         return;
     }
-    c->last_sample_ns = mono_ns();
-    mpu_scale(&raw, &c->last);
-    c->have_last = 1;
-    c->err_streak = 0;
-    c->window_samples++;
-    c->samples_total++;
+    b->recs[b->n++] = (struct bench_rec){ r->deadline_ns, r->wake_ns, r->done_ns, r->missed,
+                                          (uint8_t)ok };
+}
+
+static void handle_rec(struct imu_ctx *c, const struct imu_rec *r)
+{
+    switch (r->kind) {
+    case IMU_REC_SAMPLE:
+        rt_stats_add(&c->rt, r->deadline_ns, r->wake_ns, r->missed);
+        c->missed_total += r->missed;
+        bench_add(&c->bench, r, 1);
+        mpu_scale(&r->raw, &c->last);
+        imu_filter_update(&c->filter, &c->last,
+                          c->prev_sample_ns >= 0
+                              ? (double)(r->done_ns - c->prev_sample_ns) / (double)NS_PER_S
+                              : 0.0);
+        c->prev_sample_ns = r->done_ns;
+        c->last_sample_ns = r->done_ns;
+        c->have_last = 1;
+        c->window_samples++;
+        c->samples_total++;
+        break;
+    case IMU_REC_READ_ERR:
+        rt_stats_add(&c->rt, r->deadline_ns, r->wake_ns, r->missed);
+        c->missed_total += r->missed;
+        bench_add(&c->bench, r, 0);
+        c->window_errors++;
+        c->errors_total++;
+        break;
+    case IMU_REC_ABSENT:
+        c->status = SENSOR_ABSENT;
+        c->have_last = 0; /* never show or send a stale reading as current */
+        c->prev_sample_ns = -1;
+        c->absent_events++;
+        c->open_failures = 0;
+        rt_stats_new_stream(&c->rt);
+        ipc_event(&c->ipc, "IMU_ABSENT", "dev=%s i2c_err=%u op=%s errno=%d who_am_i=0x%02x",
+                  c->dev_path, r->err_streak, r->op ? r->op : "none", r->err,
+                  (unsigned)r->who_am_i);
+        break;
+    case IMU_REC_OPEN_FAIL:
+        c->open_failures++;
+        break;
+    case IMU_REC_OPEN:
+        if (r->down_ns >= 0)
+            ipc_event(&c->ipc, "IMU_RECONNECTED", "dev=%s down_ms=%lld open_failures=%llu",
+                      c->dev_path, (long long)(r->down_ns / NS_PER_MS),
+                      (unsigned long long)c->open_failures);
+        ipc_event(&c->ipc, "IMU_OPEN",
+                  "dev=%s addr=0x%02x who_am_i=0x%02x accel_fs_g=%d gyro_fs_dps=%d",
+                  c->dev_path, (unsigned)MPU_DEFAULT_ADDR, (unsigned)r->who_am_i,
+                  MPU_ACCEL_FS_G, MPU_GYRO_FS_DPS);
+        c->status = SENSOR_OK;
+        c->prev_sample_ns = -1;
+        rt_stats_new_stream(&c->rt);
+        break;
+    case IMU_REC_FATAL:
+        ipc_event(&c->ipc, "IMU_FATAL", "dev=%s op=%s errno=%d", c->dev_path,
+                  r->op ? r->op : "none", r->err);
+        fprintf(stderr, "imu_proc: %s: %s failed: %s\n", c->dev_path, r->op ? r->op : "?",
+                strerror(r->err));
+        c->fatal = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+static void drain(struct imu_ctx *c)
+{
+    struct imu_rec r;
+
+    while (imu_ring_pop(&c->smp->ring, &r))
+        handle_rec(c, &r);
 }
 
 static void send_data(struct imu_ctx *c)
@@ -176,7 +205,10 @@ static void send_data(struct imu_ctx *c)
 
     memset(&m, 0, sizeof m);
     msg_init_hdr(&m.h, MSG_IMU_DATA, c->status);
-    m.pitch_valid = 0; /* no complementary filter yet */
+    if (c->status == SENSOR_OK && c->filter.valid) {
+        m.pitch_valid = 1;
+        m.pitch_deg = c->filter.pitch_deg;
+    }
     ipc_send(&c->ipc, &m.h, sizeof m);
 }
 
@@ -195,42 +227,60 @@ static void show_console(const struct imu_ctx *c)
     fflush(stdout);
 }
 
+static double ns_ms(int64_t ns)
+{
+    return ns < 0 ? -1.0 : (double)ns / (double)NS_PER_MS;
+}
+
 static void log_summary(struct imu_ctx *c, int64_t now)
 {
     long long window_ms = (now - c->window_start_ns) / NS_PER_MS;
+    unsigned drops = atomic_load_explicit(&c->smp->ring.dropped, memory_order_relaxed);
+    struct rt_summary t;
+    char timing[200];
+
+    rt_stats_summary(&c->rt, &t);
+    snprintf(timing, sizeof timing,
+             "iv_p50_ms=%.2f iv_p99_ms=%.2f iv_max_ms=%.2f jit_p99_ms=%.2f lat_max_ms=%.2f "
+             "late=%llu missed=%llu ring_drops=%u",
+             ns_ms(t.iv_p50_ns), ns_ms(t.iv_p99_ns), ns_ms(t.iv_max_ns), ns_ms(t.jit_p99_ns),
+             ns_ms(t.lat_max_ns), (unsigned long long)t.late, (unsigned long long)t.missed,
+             drops);
 
     if (c->have_last && c->window_samples > 0)
         ipc_event(&c->ipc, "IMU_SUMMARY",
                   "status=%s window_ms=%lld samples=%llu i2c_errors=%llu "
                   "open_failures=%llu age_ms=%lld ax_g=%.3f ay_g=%.3f az_g=%.3f "
-                  "gx_dps=%.2f gy_dps=%.2f gz_dps=%.2f temp_c=%.1f",
+                  "gx_dps=%.2f gy_dps=%.2f gz_dps=%.2f temp_c=%.1f %s",
                   sensor_status_name(c->status), window_ms,
                   (unsigned long long)c->window_samples,
                   (unsigned long long)c->window_errors,
                   (unsigned long long)c->open_failures,
                   (long long)((now - c->last_sample_ns) / NS_PER_MS),
                   c->last.ax_g, c->last.ay_g, c->last.az_g,
-                  c->last.gx_dps, c->last.gy_dps, c->last.gz_dps, c->last.temp_c);
+                  c->last.gx_dps, c->last.gy_dps, c->last.gz_dps, c->last.temp_c, timing);
     else
         ipc_event(&c->ipc, "IMU_SUMMARY",
-                  "status=%s window_ms=%lld samples=%llu i2c_errors=%llu open_failures=%llu",
+                  "status=%s window_ms=%lld samples=%llu i2c_errors=%llu open_failures=%llu %s",
                   sensor_status_name(c->status), window_ms,
                   (unsigned long long)c->window_samples,
                   (unsigned long long)c->window_errors,
-                  (unsigned long long)c->open_failures);
+                  (unsigned long long)c->open_failures, timing);
     c->window_start_ns = now;
     c->window_samples = 0;
     c->window_errors = 0;
+    rt_stats_window(&c->rt);
 }
 
 static void log_health(struct imu_ctx *c, int64_t uptime_ns)
 {
     ipc_event(&c->ipc, "HEALTH",
               "uptime_s=%lld rss_kb=%ld status=%s samples_total=%llu i2c_errors_total=%llu "
-              "absent_events=%llu ipc_dropped=%llu",
+              "missed_total=%llu absent_events=%llu ipc_dropped=%llu",
               (long long)(uptime_ns / NS_PER_S), proc_rss_kb(), sensor_status_name(c->status),
               (unsigned long long)c->samples_total, (unsigned long long)c->errors_total,
-              (unsigned long long)c->absent_events, (unsigned long long)c->ipc.dropped);
+              (unsigned long long)c->missed_total, (unsigned long long)c->absent_events,
+              (unsigned long long)c->ipc.dropped);
 }
 
 static int64_t next_deadline(int64_t deadline, int64_t now, int64_t period)
@@ -239,23 +289,46 @@ static int64_t next_deadline(int64_t deadline, int64_t now, int64_t period)
     return deadline > now ? deadline : now + period;
 }
 
-static void sleep_until(int64_t deadline_ns)
+static void sleep_ns(int64_t ns)
 {
-    struct timespec ts = {
-        .tv_sec = (time_t)(deadline_ns / NS_PER_S),
-        .tv_nsec = (long)(deadline_ns % NS_PER_S),
-    };
+    struct timespec ts = { .tv_sec = (time_t)(ns / NS_PER_S), .tv_nsec = (long)(ns % NS_PER_S) };
 
-    /* EINTR is fine: the loop rechecks g_stop. */
-    (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+    (void)nanosleep(&ts, NULL); /* EINTR is fine: the loop rechecks g_stop */
+}
+
+/* Writes the benchmark recording. Lines starting with '#' describe the run. */
+static int bench_write(const struct imu_ctx *c, const char *sched)
+{
+    const struct bench *b = &c->bench;
+    FILE *f = fopen(b->path, "w");
+
+    if (!f)
+        return -1;
+    fprintf(f, "# imu_proc benchmark: sched=%s label=%s period_ns=%lld secs=%lld "
+               "records=%zu overflow=%llu ring_drops=%u\n",
+            sched, b->label ? b->label : "none", (long long)RT_PERIOD_NS, (long long)b->secs,
+            b->n, (unsigned long long)b->overflow,
+            atomic_load_explicit(&c->smp->ring.dropped, memory_order_relaxed));
+    fprintf(f, "deadline_ns,wake_ns,done_ns,missed,ok\n");
+    for (size_t i = 0; i < b->n; i++)
+        fprintf(f, "%lld,%lld,%lld,%u,%u\n", (long long)b->recs[i].deadline_ns,
+                (long long)b->recs[i].wake_ns, (long long)b->recs[i].done_ns,
+                (unsigned)b->recs[i].missed, (unsigned)b->recs[i].ok);
+    return fclose(f);
 }
 
 static void usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s [--dev PATH] [--run-dir DIR]\n"
-                    "  --dev PATH     I2C bus device (default %s)\n"
-                    "  --run-dir DIR  hub socket directory (default %s)\n",
-            argv0, IMU_DEFAULT_DEV, IPC_DEFAULT_RUN_DIR);
+    fprintf(stderr,
+            "usage: %s [--dev PATH] [--run-dir DIR] [--sched fifo|other]\n"
+            "          [--bench FILE [--bench-secs N] [--bench-label TEXT]]\n"
+            "  --dev PATH          I2C bus device (default %s)\n"
+            "  --run-dir DIR       hub socket directory (default %s)\n"
+            "  --sched fifo|other  sampler scheduling (default fifo, priority %d)\n"
+            "  --bench FILE        record every wake-up's timestamps, written as CSV at exit\n"
+            "  --bench-secs N      stop after N seconds (benchmark runs)\n"
+            "  --bench-label TEXT  label stored in the CSV header (e.g. idle_fifo)\n",
+            argv0, IMU_DEFAULT_DEV, IPC_DEFAULT_RUN_DIR, SAMPLER_RT_PRIORITY);
 }
 
 int main(int argc, char **argv)
@@ -263,31 +336,62 @@ int main(int argc, char **argv)
     static const struct option opts[] = {
         { "dev", required_argument, NULL, 'd' },
         { "run-dir", required_argument, NULL, 'r' },
+        { "sched", required_argument, NULL, 's' },
+        { "bench", required_argument, NULL, 'b' },
+        { "bench-secs", required_argument, NULL, 'n' },
+        { "bench-label", required_argument, NULL, 'L' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
-    struct imu_ctx c;
+    static struct sampler smp; /* the ring is large; keep it off the stack */
+    static struct imu_ctx c;
     struct heartbeat hb;
     const char *run_dir = IPC_DEFAULT_RUN_DIR;
-    int64_t start, next_tick, next_summary, next_health;
-    unsigned report_tick = 0;
+    int want_fifo = 1;
+    int64_t start, next_report, next_summary, next_health;
+    uint64_t hb_loops = 0;
+    char sched[32];
+    int mlock_errno = 0;
     int exit_code = 0;
     int tty = isatty(STDOUT_FILENO);
     int opt;
 
-    memset(&c, 0, sizeof c);
     c.dev_path = IMU_DEFAULT_DEV;
     c.status = SENSOR_ABSENT;
-    c.absent_since_ns = -1;
-    mpu_init(&c.mpu);
+    c.prev_sample_ns = -1;
+    imu_filter_init(&c.filter);
+    rt_stats_window(&c.rt);
 
-    while ((opt = getopt_long(argc, argv, "d:r:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:r:s:b:n:L:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'd':
             c.dev_path = optarg;
             break;
         case 'r':
             run_dir = optarg;
+            break;
+        case 's':
+            if (strcmp(optarg, "fifo") == 0) {
+                want_fifo = 1;
+            } else if (strcmp(optarg, "other") == 0) {
+                want_fifo = 0;
+            } else {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
+        case 'b':
+            c.bench.path = optarg;
+            break;
+        case 'n':
+            c.bench.secs = strtoll(optarg, NULL, 10);
+            if (c.bench.secs <= 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
+        case 'L':
+            c.bench.label = optarg;
             break;
         case 'h':
             usage(argv[0]);
@@ -306,43 +410,75 @@ int main(int argc, char **argv)
         fprintf(stderr, "imu_proc: bad --run-dir %s: %s\n", run_dir, strerror(errno));
         return 1;
     }
+    if (c.bench.path) {
+        /* Room for the whole run (or an hour) plus 1 %, allocated before
+         * memory is locked so nothing is allocated while sampling. */
+        int64_t secs = c.bench.secs > 0 ? c.bench.secs : 3600;
+
+        c.bench.cap = (size_t)(secs * (NS_PER_S / RT_PERIOD_NS) * 101 / 100 + 100);
+        c.bench.recs = calloc(c.bench.cap, sizeof c.bench.recs[0]);
+        if (!c.bench.recs) {
+            fprintf(stderr, "imu_proc: cannot allocate %zu benchmark records\n", c.bench.cap);
+            return 1;
+        }
+    }
+    /* Keep memory resident so the sampler never waits on a page fault. Not
+     * fatal: without permission sampling still works, with more risk. */
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0)
+        mlock_errno = errno;
+
+    heartbeat_init(&hb, "imu_proc");
+    sampler_init(&smp, c.dev_path, want_fifo);
+    c.smp = &smp;
+    if (sampler_start(&smp) < 0 && mlock_errno == 0) {
+        /* With MCL_FUTURE the thread's stack can push locked memory past
+         * RLIMIT_MEMLOCK (EAGAIN); run unlocked rather than not at all. */
+        mlock_errno = errno;
+        (void)munlockall();
+        sampler_init(&smp, c.dev_path, want_fifo);
+        (void)sampler_start(&smp);
+    }
+    if (!smp.started) {
+        int err = errno;
+
+        fprintf(stderr, "imu_proc: cannot start sampler thread: %s\n", strerror(err));
+        ipc_event(&c.ipc, "IMU_FATAL", "dev=%s op=pthread_create errno=%d", c.dev_path, err);
+        return 1;
+    }
+    if (smp.policy == SCHED_FIFO)
+        snprintf(sched, sizeof sched, "fifo:%d", SAMPLER_RT_PRIORITY);
+    else
+        snprintf(sched, sizeof sched, "other");
 
     start = mono_ns();
     c.window_start_ns = start;
-    next_tick = start;
+    next_report = start + IMU_REPORT_NS;
     next_summary = start + IMU_SUMMARY_S * NS_PER_S;
     next_health = start + IMU_HEALTH_S * NS_PER_S;
-    heartbeat_init(&hb, "imu_proc");
     ipc_event(&c.ipc, "IMU_START",
-              "ver=%d pid=%ld dev=%s addr=0x%02x rate_hz=%d summary_s=%d heartbeat=%s",
+              "ver=%d pid=%ld dev=%s addr=0x%02x rate_hz=%lld summary_s=%d heartbeat=%s "
+              "sched=%s rt_errno=%d mlock_errno=%d bench=%s",
               MSG_VERSION, (long)getpid(), c.dev_path, (unsigned)MPU_DEFAULT_ADDR,
-              IMU_RATE_HZ, IMU_SUMMARY_S, hb.fd >= 0 ? "on" : "off");
+              (long long)(NS_PER_S / RT_PERIOD_NS), IMU_SUMMARY_S, hb.fd >= 0 ? "on" : "off",
+              sched, smp.rt_errno, mlock_errno, c.bench.path ? "on" : "off");
+    if (want_fifo && smp.policy != SCHED_FIFO)
+        ipc_event(&c.ipc, "IMU_RT_FALLBACK", "wanted=fifo:%d got=other errno=%d",
+                  SAMPLER_RT_PRIORITY, smp.rt_errno);
 
-    while (!g_stop) {
+    while (!g_stop && !c.fatal) {
         int64_t now;
+        uint64_t loops;
 
-        sleep_until(next_tick);
-        if (g_stop)
-            break;
+        sleep_ns(IMU_DRAIN_NS);
+        drain(&c);
+        now = mono_ns();
 
-        if (c.mpu.fd >= 0) {
-            take_sample(&c);
-        } else if (mono_ns() >= c.next_retry_ns && try_open(&c) < 0) {
-            exit_code = 1;
-            break;
-        }
-
-        if (++report_tick >= IMU_REPORT_DIV) {
-            report_tick = 0;
+        if (now >= next_report) {
             send_data(&c);
             if (tty)
                 show_console(&c);
+            next_report = next_deadline(next_report, now, IMU_REPORT_NS);
         }
-
-        now = mono_ns();
-        /* Only reached when this tick's I2C work returned, so a stuck read
-         * stops the heartbeats. */
-        heartbeat_beat(&hb, now);
         if (now >= next_summary) {
             log_summary(&c, now);
             next_summary = next_deadline(next_summary, now, IMU_SUMMARY_S * NS_PER_S);
@@ -352,19 +488,44 @@ int main(int argc, char **argv)
             next_health = next_deadline(next_health, now, IMU_HEALTH_S * NS_PER_S);
         }
 
-        /* After an overrun, carry on from now rather than bursting to catch up. */
-        next_tick = next_deadline(next_tick, now, IMU_PERIOD_NS);
-    }
+        /* Heartbeat only while the sampler is still waking up: a sampler
+         * stuck in an I2C call stops it, and the supervisor restarts us. An
+         * ABSENT sampler keeps waking every 10 ms, so it keeps beating. */
+        loops = atomic_load_explicit(&smp.loops, memory_order_relaxed);
+        if (loops != hb_loops) {
+            uint64_t before = hb.sent;
 
+            heartbeat_beat(&hb, now);
+            if (hb.sent != before || hb.fd < 0)
+                hb_loops = loops;
+        }
+
+        if (c.bench.path && c.bench.secs > 0 && now - start >= c.bench.secs * NS_PER_S)
+            break;
+    }
+    if (c.fatal)
+        exit_code = 1;
+
+    sampler_stop(&smp);
+    drain(&c);
     if (tty)
         putchar('\n');
-    mpu_close(&c.mpu);
+    if (c.bench.path) {
+        if (bench_write(&c, sched) != 0) {
+            fprintf(stderr, "imu_proc: cannot write %s: %s\n", c.bench.path, strerror(errno));
+            exit_code = 1;
+        } else {
+            fprintf(stderr, "imu_proc: wrote %zu records to %s\n", c.bench.n, c.bench.path);
+        }
+        free(c.bench.recs);
+    }
     ipc_event(&c.ipc, "IMU_STOP",
-              "reason=%s samples_total=%llu i2c_errors_total=%llu absent_events=%llu "
-              "ipc_sent=%llu ipc_dropped=%llu",
+              "reason=%s samples_total=%llu i2c_errors_total=%llu missed_total=%llu "
+              "absent_events=%llu ipc_sent=%llu ipc_dropped=%llu",
               exit_code ? "fatal" : "signal", (unsigned long long)c.samples_total,
-              (unsigned long long)c.errors_total, (unsigned long long)c.absent_events,
-              (unsigned long long)c.ipc.sent, (unsigned long long)c.ipc.dropped);
+              (unsigned long long)c.errors_total, (unsigned long long)c.missed_total,
+              (unsigned long long)c.absent_events, (unsigned long long)c.ipc.sent,
+              (unsigned long long)c.ipc.dropped);
     ipc_client_close(&c.ipc);
     return exit_code;
 }

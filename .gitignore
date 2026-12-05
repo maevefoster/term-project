@@ -6,3 +6,4 @@ imu.log
 imu.log.1
 memcheck.log
 memcheck.log.1
+bench/
