@@ -201,15 +201,15 @@ Sent to hub as EVENTs and written by hub in the M3 log format above (see Step 1)
 - hub listens; at startup it removes a leftover socket file from an earlier run, never any other kind of file. A new connection from a source replaces the old one, so a restarted sensor process just reconnects.
 - Senders (`src/common/ipc_client.c`) connect lazily, retry at most once per second, and send with `MSG_DONTWAIT | MSG_NOSIGNAL`. A message that can't be sent (hub busy, down or restarting) is dropped and counted (`ipc_dropped` in `HEALTH`/`*_STOP`); its `seq` is still used, so hub counts the gap. Every event is also printed to the sender's stderr (the journal under systemd), so events are not lost while hub is down.
 
-### Messages (`src/common/msg.h`, `MSG_VERSION` 2)
+### Messages (`src/common/msg.h`, `MSG_VERSION` 3)
 Fixed-size structs with explicit padding, sizes checked at compile time. Same machine and compiler on both ends, so they are sent as-is.
 
 | Type | Sender | Rate | Contents |
 |---|---|---|---|
 | header (all) | | | version, type, `seq` (+1 per message sent or dropped), sender's `CLOCK_MONOTONIC` ns, status (`OK`/`ABSENT`/`NO_MARKERS`) |
 | `IMU_DATA` | imu_proc | 10 Hz | `pitch_deg`, `pitch_valid` (always 0 until the complementary filter exists); status `OK` or `ABSENT` |
-| `CAM_DATA` | cam_proc | 5 Hz, independent of the camera frame rate | `cva_deg`, `confidence`, `cva_valid`, time of the frame behind them |
-| `EVENT` | both | as they happen | name `[A-Z0-9_]+` (< 32 bytes), key=value body (< 200 bytes) |
+| `CAM_DATA` | cam_proc | 5 Hz, independent of the camera frame rate (also while ABSENT; the first Pi run measured 4 Hz there because of a fixed 250 ms sleep, since fixed) | `cva_deg`, `confidence`, `cva_valid`, time of the frame behind them |
+| `EVENT` | both | as they happen | name `[A-Z0-9_]+` (< 32 bytes), key=value body (< 400 bytes; 200 in version 2, which truncated every `CAM_SUMMARY`) |
 
 - `CAM_DATA` status: `ABSENT` while the device is gone; `NO_MARKERS` when the latest frame (at most 1 s old) had no valid markers; otherwise `OK`. The CVA is marked valid only if its frame is at most 1 s old, so stale CVA is never sent as current. The "no markers for 10 s while the IMU shows the user seated" rule is fusion logic in hub (Step 4).
 - hub checks every message: length for its type, version, type allowed on that socket, status in range, valid flags 0/1, finite values, confidence in 0..1, NUL-terminated event text. Rejects are counted per source; the first per connection is logged as `HUB_REJECT`.

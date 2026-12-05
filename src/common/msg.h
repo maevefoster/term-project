@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MSG_VERSION 2
+#define MSG_VERSION 3 /* 3: event body 200 -> 400 bytes */
 
 enum sensor_status {
     SENSOR_OK = 0,
@@ -45,7 +45,10 @@ enum msg_source {
 };
 
 #define MSG_EVENT_NAME_MAX 32  /* including NUL */
-#define MSG_EVENT_BODY_MAX 200 /* including NUL */
+/* Including NUL. Sized for the longest summaries (CAM_SUMMARY is about 280
+ * characters) while a logged record still fits APPLOG_LINE_MAX (512) with
+ * its timestamps, process and event name. */
+#define MSG_EVENT_BODY_MAX 400
 
 struct msg_hdr {
     uint16_t version;
@@ -81,7 +84,7 @@ struct msg_event {
 _Static_assert(sizeof(struct msg_hdr) == 24, "msg_hdr layout");
 _Static_assert(sizeof(struct msg_imu_data) == 32, "msg_imu_data layout");
 _Static_assert(sizeof(struct msg_cam_data) == 48, "msg_cam_data layout");
-_Static_assert(sizeof(struct msg_event) == 256, "msg_event layout");
+_Static_assert(sizeof(struct msg_event) == 456, "msg_event layout");
 
 /* Largest message, for receive buffers. */
 #define MSG_MAX_SIZE sizeof(struct msg_event)

@@ -147,6 +147,12 @@ static void test_event(void)
     EXPECT(&m, sizeof m, MSG_SRC_IMU, "event_name");
 
     m = event("EV", "x=1");
+    memset(m.body, 'a', sizeof m.body - 1);           /* longest allowed body */
+    m.body[sizeof m.body - 1] = '\0';
+    CHECK(sizeof m.body >= 400);
+    EXPECT(&m, sizeof m, MSG_SRC_IMU, NULL);
+
+    m = event("EV", "x=1");
     memset(m.body, 'a', sizeof m.body);               /* no NUL */
     EXPECT(&m, sizeof m, MSG_SRC_IMU, "event_unterminated");
 

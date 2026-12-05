@@ -317,7 +317,12 @@ int main(int argc, char **argv)
                 if (r > 0)
                     next_retry = now + CAM_RETRY_NS;
             } else {
-                sleep_ms(CAM_IDLE_MS);
+                /* Wake for the next CAM_DATA or retry, whichever is first,
+                 * so ABSENT status still goes out at 5 Hz. */
+                int64_t wake = next_retry < next_data ? next_retry : next_data;
+                int64_t ms = (wake - now) / NS_PER_MS;
+
+                sleep_ms(ms < 1 ? 1 : ms > CAM_IDLE_MS ? CAM_IDLE_MS : (long)ms);
             }
         } else {
             switch (cam_next_frame(&c.cam, CAM_POLL_MS, on_frame, &c)) {

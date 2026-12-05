@@ -105,13 +105,36 @@ int main(void)
     CHECK(strcmp(buf.ev.body, "a=7 b=x") == 0);
     CHECK(buf.ev.h.seq == 2);
 
+    /* A summary-length body (CAM_SUMMARY is about 280 characters) must
+     * arrive whole; only a body over the limit becomes truncated=1. */
+    {
+        char longval[340], overval[MSG_EVENT_BODY_MAX + 20];
+
+        memset(longval, 'x', sizeof longval - 1);
+        longval[sizeof longval - 1] = '\0';
+        memset(overval, 'y', sizeof overval - 1);
+        overval[sizeof overval - 1] = '\0';
+
+        ipc_event(&cl, "TEST_LONG", "v=%s", longval);
+        n = recv(cfd, &buf, sizeof buf, 0);
+        CHECK(n == (ssize_t)sizeof(struct msg_event));
+        CHECK(msg_validate(&buf, (size_t)n, MSG_SRC_IMU) == NULL);
+        CHECK(strlen(buf.ev.body) == 2 + strlen(longval));
+        CHECK(strncmp(buf.ev.body, "v=xxx", 5) == 0);
+
+        ipc_event(&cl, "TEST_OVER", "v=%s", overval);
+        n = recv(cfd, &buf, sizeof buf, 0);
+        CHECK(n == (ssize_t)sizeof(struct msg_event));
+        CHECK(strcmp(buf.ev.body, "truncated=1") == 0);
+    }
+
     /* Hub goes away: the next send fails, the client closes its socket and
      * keeps running. */
     close(cfd);
     send_imu(&cl, &rc);
     CHECK(rc == -1);
     CHECK(cl.fd < 0);
-    CHECK(cl.sent == 2);
+    CHECK(cl.sent == 4);
     CHECK(cl.dropped == 2);
 
 out_listener:
