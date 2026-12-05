@@ -272,7 +272,7 @@ killing it. `SUP_CHILD_EXIT ... cause=watchdog` (mono 611.665) did reach the new
 reported to that hub and its log. And imu_proc's 10 Hz console line went to the journal as a new line each time
 (about 860,000 lines a day).
 
-**Fixes made after these tests (not yet re-tested on the Pi):**
+**Fixes made after these tests (commit 850ec58):**
 1. Stop order: sensors first, then `SUP_STOP`, then hub; hub reads what is queued before `HUB_STOP`; each child in its
    own process group so Ctrl-C reaches only the supervisor.
 2. imu_proc prints its console line only when stdout is a terminal.
@@ -281,5 +281,19 @@ reported to that hub and its log. And imu_proc's 10 Hz console line went to the 
 4. The supervisor holds its events while hub is not running or is being killed, so `SUP_WATCHDOG` for hub reaches the
    new hub.
 
-**Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, the hand-run
-and `systemctl stop` checks again with the fixes, and anything needing the camera.
+### Re-test of the fixes (2026-12-05, commit 850ec58, live, as a service)
+
+| Fix | Check | Result |
+|---|---|---|
+| 1 Stop order | `sudo systemctl stop posture-supervisor`, twice (mono 2633.65 and 2844.53) | **Pass.** Both times the log has `SUP_STOPPING ... order=sensors,hub`, `IMU_STOP`, `CAM_STOP`, `SUP_CHILD_EXIT ... cause=stop` for both sensors, `SUP_STOP`, then `HUB_STOP`, within 0.08 s. |
+| 2 Quiet journal | `journalctl -u posture-supervisor -n 20` | **Pass.** No `accel[g]` lines (reported by the team; output not saved). |
+| 3 Second hub | `./build/hub` by hand while the service ran | **Pass.** Printed that another hub is already running and exited (reported by the team; output not saved). |
+| 4 Hub watchdog record | `kill -STOP` on hub | **Pass.** `SUP_WATCHDOG child=hub silent_ms=3098` (mono 2711.961) is now in the log, with `cause=watchdog`; the new hub started at 2713.061 (+1.10 s) and both sensors reconnected 0.20 s and 0.30 s later without restarting. |
+
+During the hub hang and restart the sensors dropped 12 (imu_proc) and 7 (cam_proc) messages they could not send,
+counted in `ipc_dropped` in their `*_STOP` records: about 4 s of hub outage.
+
+The Ctrl-C stop of a supervisor started by hand was not re-tested (same stop code as `systemctl stop`).
+
+**Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, and anything
+needing the camera.
