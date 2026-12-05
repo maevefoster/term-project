@@ -163,3 +163,62 @@ computed by hand from the pasted logs; `tools/posture_summary.py` produces the s
 
 **Not done:** IMU pitch alongside the angle, fused/IMU-only/camera-only confusion matrices, definitions of positive and
 negative classes, different people or lighting. This is not the accuracy evaluation.
+
+## Step 1 hub/IPC checks: IMU unplug and hub restart (2026-12-05, live, IMU only)
+
+**Live run on the Pi, not replay.** hub, imu_proc and cam_proc started by hand (no supervisor, so `heartbeat=off`).
+Camera disconnected on purpose for the whole run, so cam_proc reported ABSENT throughout. Build: before commit
+23df1f4, so `ver=2` (see "Known problems in this build" below). Times are the first field of each `posture.log` line
+(`CLOCK_MONOTONIC`, seconds).
+
+**IMU fully unplugged (whole connector), twice:**
+
+| | `IMU_ABSENT` (5 failed reads) | hub mode change | hub delay | `IMU_RECONNECTED` | hub mode back | hub delay |
+|---|---|---|---|---|---|---|
+| 1 | 127964.173 | DEGRADED(imu-only) to NO_SENSORS, 127964.637 | 0.46 s | 127967.296 (down_ms=3123) | 127967.637 | 0.34 s |
+| 2 | 127987.847 | DEGRADED(imu-only) to NO_SENSORS, 127988.637 | 0.79 s | 127994.983 (down_ms=7136) | 127995.637 | 0.65 s |
+
+- imu_proc stayed up and kept sending `IMU_DATA` with status ABSENT (`imu_gaps=0`, no new `IMU_START`); hub treated it
+  as absent, not crashed.
+- Readings after each reconnect were real (non-zero, total acceleration near 1 g once still); the board was being moved
+  around in between.
+- **Target "DEGRADED within 5 s": met** in both trials, measured from `IMU_ABSENT` to hub's mode change. The time from
+  the physical unplug to `IMU_ABSENT` was not recorded (5 reads at 10 ms, so about 50 ms by design, not measured).
+- **Target "full recovery within 10 s of replug": not measured.** The moment of replugging was not recorded, only
+  `IMU_RECONNECTED`. Next time, note the clock time of the replug.
+- This was a short unplug, not the 10-minute unplug in the evaluation plan.
+
+**hub `kill -9` and restart by hand:**
+- Last hub record 128057.899; no `HUB_STOP` (killed); new `HUB_START` at 128093.390 (restarted by hand about 35 s later).
+- cam_proc reconnected 0.28 s and imu_proc 0.74 s after the new hub started (retry once per second); neither was
+  restarted (no new `*_START`, `open_failures` continued). Mode back to DEGRADED(imu-only) at hub's first tick.
+- Events sent while hub was down were not logged (they went only to the senders' stderr), as designed.
+
+**Rates:** `imu_msgs` rose 607 per minute (target 10 Hz, about 600). `cam_msgs` rose 245 per minute while the camera was
+absent (target 5 Hz, about 300).
+
+**Known problems in this build (fixed in 23df1f4; re-run below):**
+- Every `CAM_SUMMARY` was logged as `truncated=1`: event bodies were limited to 200 bytes and `CAM_SUMMARY` is about
+  280 characters. Limit raised to 400 (`MSG_VERSION` 3).
+- `cam_msgs` at 4 Hz instead of 5 Hz while the camera is absent, from a fixed 250 ms sleep.
+
+### Re-run with the fixes (2026-12-05, commit 23df1f4, live, IMU only)
+
+Same setup: started by hand, camera disconnected on purpose. All three programs report `ver=3`.
+
+- **Fix 1 verified:** every `CAM_SUMMARY` arrived whole (all fields, e.g. `status=ABSENT ... open_failures=2 mk_frames=0 ...
+  cva_deg=-1.0 cva_conf=-1.00`); no `truncated=1`.
+- **Fix 2 verified:** cam_proc connected at 128424.08 and `HUB_SUMMARY` at 128478.02 showed `cam_msgs=277`, about
+  5.1 per second (target 5 Hz).
+- **IMU fully unplugged:** `IMU_ABSENT` 128472.765; hub DEGRADED(imu-only) to NO_SENSORS 128473.015 (**0.25 s**).
+  `IMU_RECONNECTED` 128494.928 (down_ms=22163, open_failures=5); hub back 128495.015 (0.09 s). The retries match the
+  1, 2, 4, 5, 5, 5 s schedule (the sixth attempt at about +22.0 s succeeded), so recovery after a replug is bounded by
+  the 5 s retry period plus the 100 ms wake check; the replug moment itself was again not recorded.
+- **hub `kill -9` and restart by hand:** last record of the old hub 128524.081, no `HUB_STOP`; new `HUB_START` 128533.097.
+  imu_proc reconnected after 0.71 s and cam_proc after 1.18 s (each retries once per second; cam_proc's previous
+  attempt fell just before the new socket existed). Neither restarted. `imu_rejects=0 imu_gaps=0 cam_rejects=0 cam_gaps=0`.
+
+**Step 1 result:** passes on everything that can run without the camera.
+
+**Not done:** mode `OK` and the camera unplug/replug (need the camera), the 10-minute unplug, and a measured
+replug-to-recovery time.
