@@ -132,6 +132,51 @@ python3 tools/posture_summary.py --baseline baseline_upright --skip 5 --max-hold
 ```
 `baseline_upright_end` against `baseline_upright` shows whether the baseline drifted over the session.
 
+## Session 3: natural activity with a deliberate sit-tall baseline (about 19 minutes, one person)
+
+Why: in `natural1` the upright mean drifted from 71.9° (start, "comfortable") to 81.7° (end), and against
+one fixed baseline the start hold alone looked 21% "bad" for runs of 3 s or more. The product exists to
+turn bad posture into good, so the baseline must be a *deliberate* sit-tall, not whatever the person
+started in.
+
+Working definition (Tiffany, pending Maeve and `DESIGN.md`): leaning in while typing or reading counts as
+BAD, same as looking down at a phone. Only GOOD and BAD exist; no in-between class.
+
+Sit-tall cue, the same every time: sit back against the chair, ears over shoulders, chin level, shoulders
+relaxed, eyes on the screen. Three sit-tall holds (start, halfway, end) measure the drift directly.
+
+File name `natural2`. Terminal C, after setting up `mark` (with `F=natural2`):
+```bash
+acts="typing reading phone_down reach_desk drink turn_head lean_back stretch"
+sit() { mark transition; echo ">>> SIT TALL ($1): back on the chair, ears over shoulders, chin level (20 s)"; sleep 5
+        mark $1; sleep 20; }
+sit tall_start
+n=0
+for a in $(shuf -e $acts $acts); do
+  case $a in
+    typing)     msg="type on the keyboard as you normally would" ;;
+    reading)    msg="read something on the screen, hand resting on the mouse" ;;
+    phone_down) msg="hold your phone and look down at it" ;;
+    reach_desk) msg="reach for the mouse, a pen or a cup on the desk, then come back" ;;
+    drink)      msg="take sips from a cup or bottle" ;;
+    turn_head)  msg="look left, then right, then back at the screen, repeatedly" ;;
+    lean_back)  msg="lean back in the chair, relaxed" ;;
+    stretch)    msg="stretch your arms and neck, then sit back" ;;
+  esac
+  mark transition; echo ">>> NEXT ($a): $msg"; sleep 5
+  mark $a; echo ">>> $a (60 s)"; sleep 60
+  n=$((n+1)); [ $n -eq 8 ] && sit tall_mid
+done
+sit tall_end
+echo ">>> DONE"
+```
+
+Analysis, on the Pi (baseline = the start sit-tall; `tall_mid` and `tall_end` show the drift):
+```bash
+python3 tools/posture_summary.py --baseline tall_start --dwell 3,5,10 --dwell-margin 10 --skip 5 --max-hold 61 ~/natural2.txt
+```
+Camera-only again; record the IMU in terminal B as in Session 2 so the raw readings are kept for replay.
+
 ## What these feed
 
 1. Pick the strict margin: the smallest drop that keeps natural-activity false alarms acceptable while still
