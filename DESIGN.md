@@ -397,6 +397,8 @@ Adding a setting: a field in `struct posture_params` and one row in `posture_par
 - Until fusion.c is written it returns UNKNOWN with the note "fusion not written yet"; no alerts depend on it yet.
 
 ### Posture workbench (offline, labeled REPLAY)
+Raw recordings first: `python3 tools/imu_segments.py REC.csv [--ref LABEL]` gives per-label means and SDs of the raw accelerometer (g) and gyro (deg/s) readings and how each accelerometer axis moved from a reference hold. It computes no angle; it is for Phase A (gyro bias and noise) and Phase B (which axis and sign is pitch), and works before the filter exists.
+
 1. `imu_proc --record` a session on the Pi (service stopped), typing labels as the person changes posture.
 2. `build/filter_replay REC.csv FILT.csv`: the student filter over the recording.
 3. `python3 tools/posture_eval.py pitch FILT.csv`: pitch p5/p50/p95 and drift per labeled hold, the evidence for choosing thresholds.

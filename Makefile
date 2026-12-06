@@ -150,6 +150,7 @@ test: $(TESTS)
 	@echo "== tools/kill_analyze.py --self-test"; python3 tools/kill_analyze.py --self-test
 	@echo "== tools/resmon.py --self-test"; python3 tools/resmon.py --self-test
 	@echo "== tools/posture_eval.py --self-test"; python3 tools/posture_eval.py --self-test
+	@echo "== tools/imu_segments.py --self-test"; python3 tools/imu_segments.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
