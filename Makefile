@@ -9,6 +9,7 @@
 #   make camdebug        build build/cam_debug, the live marker debug viewer (Pi desktop, SDL2)
 #   make boundarycheck   grep src/ for network, model and image-writing APIs
 #   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
+#   make killtrials      mechanism E kill trials on the Pi (service running; KILL_TRIALS=1 for a quick check)
 #   make deploy PI=pi@<host>
 #   sudo make install    copy built binaries to $(LIBDIR) and install the systemd unit (Pi)
 #   sudo make uninstall  stop/disable the service, remove unit and binaries (keeps logs)
@@ -49,7 +50,7 @@ BINS         := supervisor hub imu_proc cam_proc
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
 .PHONY: all test asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
-        install uninstall
+        install uninstall killtrials
 
 all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc
 
@@ -115,6 +116,7 @@ $(BUILD)/test_posture_detect: $(call obj,tests/test_posture_detect.c src/cam_pro
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 	@echo "== tools/jitter_stats.py --self-test"; python3 tools/jitter_stats.py --self-test
+	@echo "== tools/kill_analyze.py --self-test"; python3 tools/kill_analyze.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
@@ -185,6 +187,17 @@ uninstall:
 BENCH_SECS ?= 1800
 jitterbench: $(BUILD)/imu_proc
 	sudo SECS=$(BENCH_SECS) BIN=./$(BUILD)/imu_proc bash tools/jitterbench.sh
+
+# Mechanism E kill trials (Pi, service running, as the service user):
+# KILL_TRIALS kills each of imu_proc, cam_proc and hub at random times, 65-95 s
+# apart (about 40 min for 10 each), then the analysis of posture.log.
+# Quick check: make killtrials KILL_TRIALS=1
+KILL_TRIALS ?= 10
+POSTURE_LOG ?= /var/lib/posture/posture.log
+killtrials:
+	@out=bench/kills-$$(date +%Y%m%d-%H%M%S); \
+	python3 tools/kill_trials.py --trials $(KILL_TRIALS) --out $$out.csv && \
+	python3 tools/kill_analyze.py $$out.csv $(POSTURE_LOG) | tee $$out.txt
 
 soakcheck:
 	@echo "$@: not implemented in M3"; exit 1

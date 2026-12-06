@@ -268,6 +268,18 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - Hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, and `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`, which make the offline requirement enforced rather than just followed.
 - `LimitRTPRIO=80` and `LimitMEMLOCK=64M` (Step 3) let `imu_proc`'s sampler use `SCHED_FIFO` 80 and lock its memory under the service.
 
+### Kill trials (mechanism E evaluation)
+- `make killtrials` (Pi, service running, as the service user) runs `tools/kill_trials.py`, then `tools/kill_analyze.py` on `/var/lib/posture/posture.log` (and `posture.log.1`). Results go to `bench/kills-<date>.csv` and `.txt`.
+- The runner sends `SIGKILL` to `imu_proc`, `cam_proc` and `hub`, 10 each by default, in a random interleaved order from a recorded seed. It records each kill time on `CLOCK_MONOTONIC`, the same clock as the log. It only kills a process with that exact name whose parent is the running supervisor.
+- **Spacing (team decision):** random 65–95 s between kills, and a target is killed only after it has run at least 61 s. The supervisor's backoff resets after 60 s of running, so each trial measures recovery from the 1 s first restart rather than the backoff. About 40 minutes for 30 kills.
+- **Detection:** kill → the supervisor's `SUP_CHILD_EXIT` for that pid (its `mono=` time). Target ≤ 3 s.
+- **Recovery (team decision):** kill → the restarted process doing its job again. Target ≤ 5 s.
+  - `imu_proc`: its first `IMU_OPEN`.
+  - `cam_proc`: its first `CAM_OPEN`, or `CAM_ABSENT` while the camera is unplugged.
+  - `hub`: hub's mode back to what it was before the kill, after its `HUB_START`; `HUB_START` is reported too.
+- A process passes when both targets are met in at least 90 % of its trials (9 of 10). A record not found within 60 s is reported as missing and counts as a miss; nothing is estimated.
+- Only `kill -9` (the design's fault). Hangs (`kill -STOP`) are not part of these trials.
+
 ## Step 3: SCHED_FIFO sampler and the jitter benchmark (mechanism C)
 
 ### Threads in imu_proc
