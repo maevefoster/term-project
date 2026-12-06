@@ -46,6 +46,18 @@ STATUS_RE = re.compile(r"\|\s*(OK|NO_USER)\s+CVA=(-?\d+(?:\.\d+)?)")
 BOUNDARY_LABELS = {"transition"}
 
 
+_FRAC_RE = re.compile(r"\.(\d+)Z$")
+
+
+def parse_ts(s):
+    """Parses 2026-11-20T00:38:51.519Z. Accepts any number of fractional digits
+    (GNU date %3N gives 3, some other `date` implementations give 9)."""
+    m = _FRAC_RE.search(s)
+    if m:
+        s = s[:m.start()] + "." + (m.group(1) + "000000")[:6] + "Z"
+    return datetime.strptime(s, TS_FMT)
+
+
 def parse_hold_data(lines, max_hold):
     """Returns a list of holds: {label, start, readings=[(secs_into_hold, cva or None)]}."""
     holds = []
@@ -55,7 +67,7 @@ def parse_hold_data(lines, max_hold):
         if not m:
             continue
         try:
-            t = datetime.strptime(m.group(1), TS_FMT)
+            t = parse_ts(m.group(1))
         except ValueError:
             continue
         rest = m.group(2)
@@ -207,6 +219,10 @@ def selftest():
     b = summarize_hold(holds[1], skip=8.0)
     assert b["secs"] == 10 and b["valid"] == 10 and b["settled_n"] == 2 and b["settled_mean"] == 40.0, b
     assert b["mean_all"] == 40.0, b
+    # timestamps with 3 or 9 fractional digits both parse
+    assert parse_ts("2026-11-20T00:38:51.519Z").microsecond == 519000
+    assert parse_ts("2026-11-20T00:38:51.519695780Z").microsecond == 519695
+
     # margin table: baseline 70 everywhere except half of "dip" at 60
     def hold(label, vals):
         return {"label": label, "settled_vals": vals}
