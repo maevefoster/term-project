@@ -363,3 +363,53 @@ Supports the student-written complementary filter: record real IMU motion once, 
 
 ### Fixtures
 `tools/make_imu_fixtures.py` writes SYNTHETIC recordings to `tests/fixtures/` (flat and still; a +10 °/s turn about Y with the accelerometer left unchanged, so gyro and accelerometer disagree on purpose; a 30 ms gap and a reconnect). They test the workbench, not posture. `tests/test_imu_replay.c` checks the parser and dt rule with a stand-in filter.
+
+## Posture tolerance settings and the fusion seam
+
+What counts as good or bad posture is set by numbers in a text file, not in code, so the team can change them on the running Pi. The rule that uses them is the student-written fusion state machine (`src/hub/fusion.c`, Maeve), which Claude does not write (CLAUDE.md section 1).
+
+### The settings file (`/etc/posture/posture.conf`)
+- Shipped as `deploy/posture.conf`; `sudo make install` copies it only if `/etc/posture/posture.conf` doesn't exist yet, so live edits survive reinstalls.
+- One `name = value` per line, `#` comments. `unset` (or nothing) leaves a setting unset. Angles are degrees of deviation from the calibrated upright baseline, in the bad direction; times are seconds.
+- Checked by `src/hub/posture_params.c`: unknown names (typos), repeated names, non-numbers and values outside a setting's range are errors, and each "good again" angle must not be above its "bad" angle. A file with any error is rejected as a whole and the previous settings stay in force.
+- All angle thresholds start unset: the M2 design gives none (CLAUDE.md section 8). `slouch_dwell_s = 5` comes from the design's 5 s hysteresis.
+
+| Setting | Range | Meaning (as used by fusion.c) |
+|---|---|---|
+| `calib_hold_s` | 1-60 s | sitting upright this long sets the baseline |
+| `slouch_on_deg` / `slouch_off_deg` | 0-90° | pitch deviation that counts as bad / as good again (off ≤ on) |
+| `cva_on_deg` / `cva_off_deg` | 0-90° | camera CVA deviation, same idea |
+| `min_cva_confidence` | 0-1 | CVA readings below this are ignored |
+| `slouch_dwell_s` / `good_dwell_s` | 0-120 s | bad this long before SLOUCH / good this long before GOOD |
+| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | as above | stricter values in DEGRADED(imu-only) |
+| `cam_only_cva_on_deg`, `_off_deg`, `cam_only_slouch_dwell_s` | as above | stricter values in DEGRADED(cam-only) |
+
+Adding a setting: a field in `struct posture_params` and one row in `posture_param_defs[]` (`posture_params.c`); parsing, range checks, logging and reloads then cover it.
+
+### Live reload in hub
+- On every 1 Hz tick hub checks the file's identity (inode, size, modification time). When the file was saved, it is re-read: about a second after saving, the new values are in force. `SIGHUP` to hub forces a reload. The systemd unit and supervisor are unchanged.
+- Log records: `CONFIG_LOADED` and `CONFIG_VALUES` (all settings) at start-up, `CONFIG_CHANGED version=N changed=K name=old->new ...` on each successful reload, `CONFIG_REJECTED reason=...` (names the line) or `CONFIG_MISSING` otherwise, with `keeping=previous|none`. Every `POSTURE` record carries the `config_version` in force, so each test result can be tied to its settings.
+
+### Fusion seam (`src/hub/fusion.h`, `fusion.c`)
+- hub calls `fusion_step()` once per tick with: hub's sensor mode; `imu_usable` and `cam_usable` (connected, fresh within 2 s, status OK; camera with a valid CVA); the latest pitch and its `pitch_valid` flag; the latest CVA and confidence; the current settings and their version. Values of an unusable sensor are not passed.
+- It returns `GOOD`, `SLOUCH`, `AWAY` or `UNKNOWN` (no decision: not calibrated, settings unset, no usable sensor) plus an optional short note. Everything it needs to remember (baseline, timers, current state) lives in `struct fusion_state`, which the team defines.
+- hub logs `POSTURE from=... to=... mode=... pitch_deg=... cva_deg=... config_version=... note=...` on each change (synced to disk at once), and `HUB_SUMMARY` adds `posture=` and seconds spent in each posture since hub started (the design's upright/slouched durations). An out-of-range return is logged once as `FUSION_ERROR` and treated as UNKNOWN.
+- Until fusion.c is written it returns UNKNOWN with the note "fusion not written yet"; no alerts depend on it yet.
+
+### Posture workbench (offline, labeled REPLAY)
+1. `imu_proc --record` a session on the Pi (service stopped), typing labels as the person changes posture.
+2. `build/filter_replay REC.csv FILT.csv`: the student filter over the recording.
+3. `python3 tools/posture_eval.py pitch FILT.csv`: pitch p5/p50/p95 and drift per labeled hold, the evidence for choosing thresholds.
+4. `build/fusion_replay --config posture.conf [--set slouch_on_deg=10] FILT.csv FUS.csv`: the student fusion at a simulated 1 Hz tick, DEGRADED(imu-only) because recordings hold no camera data.
+5. `python3 tools/posture_eval.py score FUS.csv`: confusion matrix per 1 s tick, detection and false-positive rates (denominators include UNKNOWN ticks).
+
+Label convention: the first word is the truth class, `GOOD`, `SLOUCH` or `AWAY`; any other first word (e.g. `IGNORE reach`) is not scored. The first 5 s after each label change are left out of both reports (`--skip`).
+
+### IMU mounting (team decision, 2026-12-06)
+The MPU-6050 sits at the base of the neck, centered over C7/T1 just below the collar line, rather than lower on the upper back, so chair backs don't knock it. Taped to skin or to a snug collar, board orientation marked and kept the same at every mount, cable routed down the back with slack so head turns don't pull it. Expected effect: looking down (phone, keyboard) changes the pitch more than with a mid-back mount, so how that posture is labeled matters (decision pending).
+
+### Test phases on a person (plan, 2026-12-06)
+- **A. Bench (no person):** still for 5 min (gyro bias, noise); held at known angles 0/15/30/45° against a protractor or inclinometer (the only check of the filter against a true angle); shaken at a fixed angle.
+- **B. Mount and axes:** upright, lean forward, recline, lean left and right, 20 s each. The per-label raw accelerometer means show which axis and sign is pitch; the convention is recorded here before the filter's tilt step is written.
+- **C. Scripted sessions (about 15 min, 3 shuffled rounds):** upright, mild slouch, strong slouch, lean forward to type with a straight back, look down at a phone, recline, reach and return, stand and walk away. Cues become labels; an observer's note overrides a cue the subject didn't hold. At least two subjects, remounted between sessions. IMU data only, subjects recorded by ID.
+- **D. Natural work (20-30 min):** observer labels posture changes as they happen; the realistic false-positive test.

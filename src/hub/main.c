@@ -5,8 +5,9 @@
  * One SOCK_SEQPACKET listening socket per source (<run_dir>/imu.sock,
  * cam.sock, and sup.sock for the supervisor's EVENTs); the socket a message
  * arrives on identifies its sender. A new connection from a source replaces
- * the old one, so a restarted process simply reconnects. Posture decisions
- * (fusion) come later.
+ * the old one, so a restarted process simply reconnects. Each tick also
+ * reloads the posture settings file if it was saved (or on SIGHUP) and runs
+ * the student-written fusion (fusion.c), logging posture changes.
  */
 #define _GNU_SOURCE /* accept4 */
 #include <errno.h>
@@ -27,11 +28,13 @@
 #include <unistd.h>
 
 #include "applog.h"
+#include "fusion.h"
 #include "heartbeat.h"
 #include "hub_checks.h"
 #include "hub_state.h"
 #include "ipc_client.h"
 #include "msg.h"
+#include "posture_params.h"
 #include "procstat.h"
 #include "timeutil.h"
 
@@ -62,8 +65,19 @@ struct hub_link {
     int fd;
     int reject_logged; /* first reject on this connection already logged */
     struct hub_source st;
-    struct msg_imu_data last_imu; /* latest data, kept for fusion later */
+    struct msg_imu_data last_imu; /* latest data, passed to fusion each tick */
     struct msg_cam_data last_cam;
+};
+
+/* What identifies one version of the settings file: a save (in place or by
+ * rename, as most editors do) changes at least one of these. */
+struct cfg_key {
+    int exists;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    long long mtime_s;
+    long mtime_ns;
 };
 
 struct hub {
@@ -82,6 +96,19 @@ struct hub {
     char log_dir[APPLOG_PATH_MAX];
     int summaries_suspended;   /* low disk: optional summaries not written */
     uint64_t events_1h, absent_1h, restarts_1h, watchdog_1h, suppressed_1h;
+
+    /* Posture tolerance settings (posture.conf), reloaded when the file
+     * changes or on SIGHUP. */
+    const char *config_path;
+    struct posture_params params;
+    unsigned params_version;   /* successful loads so far */
+    struct cfg_key cfg_seen;   /* file identity at the last load attempt */
+
+    /* Student-written fusion (fusion.c), run on the 1 Hz tick. */
+    struct fusion_state fus;
+    enum posture_state posture;
+    uint64_t posture_s[4];     /* seconds in each posture since start */
+    int fusion_bad_logged;     /* an invalid state from fusion was logged */
 };
 
 static int epoll_add(int epfd, int fd, uint32_t tag)
@@ -383,6 +410,148 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
     h->events_1h = h->absent_1h = h->restarts_1h = h->watchdog_1h = h->suppressed_1h = 0;
 }
 
+static void cfg_key_read(const char *path, struct cfg_key *k)
+{
+    struct stat st;
+
+    memset(k, 0, sizeof *k);
+    if (stat(path, &st) < 0)
+        return;
+    k->exists = 1;
+    k->dev = st.st_dev;
+    k->ino = st.st_ino;
+    k->size = st.st_size;
+    k->mtime_s = (long long)st.st_mtim.tv_sec;
+    k->mtime_ns = st.st_mtim.tv_nsec;
+}
+
+static int cfg_key_same(const struct cfg_key *a, const struct cfg_key *b)
+{
+    return a->exists == b->exists && a->dev == b->dev && a->ino == b->ino &&
+           a->size == b->size && a->mtime_s == b->mtime_s && a->mtime_ns == b->mtime_ns;
+}
+
+/* Logs every setting, split over as many CONFIG_VALUES records as needed. */
+static void log_config_values(struct hub *h)
+{
+    size_t next = 0;
+    int part = 1;
+
+    while (next < posture_param_count) {
+        char buf[360];
+
+        if (posture_params_format(&h->params, &next, buf, sizeof buf) == 0)
+            break; /* a single setting longer than buf: can't happen with these names */
+        applog_write(&h->log, "CONFIG_VALUES", "version=%u part=%d %s", h->params_version, part++,
+                     buf);
+    }
+}
+
+/* (Re)reads the settings file. A missing or invalid file never replaces
+ * settings already loaded; the reason is logged once per file version. */
+static void load_config(struct hub *h, const char *why)
+{
+    struct posture_params np;
+    char err[POSTURE_ERR_MAX];
+    int rc = posture_params_load(h->config_path, &np, err, sizeof err);
+    int err_no = errno;
+    const char *keeping = h->params_version ? "previous" : "none";
+
+    cfg_key_read(h->config_path, &h->cfg_seen);
+    if (rc == -1 && err_no == ENOENT) {
+        applog_write(&h->log, "CONFIG_MISSING", "path=%s why=%s keeping=%s", h->config_path, why,
+                     keeping);
+    } else if (rc < 0) {
+        applog_write(&h->log, "CONFIG_REJECTED", "path=%s why=%s keeping=%s reason=%s",
+                     h->config_path, why, keeping, err);
+    } else if (h->params_version == 0) {
+        h->params = np;
+        h->params_version = 1;
+        applog_write(&h->log, "CONFIG_LOADED", "path=%s why=%s version=%u set=%zu of=%zu",
+                     h->config_path, why, h->params_version, posture_params_count_set(&np),
+                     posture_param_count);
+        log_config_values(h);
+    } else {
+        char diff[280]; /* keeps the record under APPLOG_LINE_MAX; changed= gives the full count */
+        size_t changed = posture_params_diff(&h->params, &np, diff, sizeof diff);
+
+        h->params = np;
+        h->params_version++;
+        applog_write(&h->log, "CONFIG_CHANGED", "path=%s why=%s version=%u changed=%zu %s",
+                     h->config_path, why, h->params_version, changed, diff);
+    }
+    (void)applog_sync(&h->log);
+}
+
+/* Reloads when the file was saved since the last attempt (checked on the
+ * 1 Hz tick, so an edit takes effect within about a second). */
+static void check_config(struct hub *h)
+{
+    struct cfg_key now;
+
+    cfg_key_read(h->config_path, &now);
+    if (!cfg_key_same(&now, &h->cfg_seen))
+        load_config(h, "file_changed");
+}
+
+/* Runs the student-written fusion for this tick and logs posture changes. */
+static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
+{
+    struct hub_link *imu = &h->links[MSG_SRC_IMU];
+    struct hub_link *cam = &h->links[MSG_SRC_CAM];
+    struct fusion_input in;
+    struct fusion_output out;
+    enum posture_state p;
+
+    memset(&in, 0, sizeof in);
+    in.now_ns = now;
+    in.mode = mode;
+    in.imu_usable = hub_source_fresh(&imu->st, now);
+    if (in.imu_usable) {
+        in.pitch_valid = imu->last_imu.pitch_valid != 0;
+        in.pitch_deg = imu->last_imu.pitch_deg;
+    }
+    in.cam_usable = hub_source_fresh(&cam->st, now);
+    if (in.cam_usable) {
+        in.cva_deg = cam->last_cam.cva_deg;
+        in.cva_confidence = cam->last_cam.confidence;
+    }
+    in.params = &h->params;
+    in.params_version = h->params_version;
+
+    memset(&out, 0, sizeof out);
+    fusion_step(&h->fus, &in, &out);
+    out.note[sizeof out.note - 1] = '\0';
+    p = out.state;
+    if (p != POSTURE_UNKNOWN && p != POSTURE_GOOD && p != POSTURE_SLOUCH && p != POSTURE_AWAY) {
+        if (!h->fusion_bad_logged)
+            applog_write(&h->log, "FUSION_ERROR", "invalid_state=%d treated_as=UNKNOWN", (int)p);
+        h->fusion_bad_logged = 1;
+        p = POSTURE_UNKNOWN;
+    }
+    h->posture_s[h->posture]++;
+    if (p == h->posture)
+        return;
+    {
+        char pitch[16], cva[16];
+
+        if (in.imu_usable && in.pitch_valid)
+            snprintf(pitch, sizeof pitch, "%.1f", (double)in.pitch_deg);
+        else
+            snprintf(pitch, sizeof pitch, "none");
+        if (in.cam_usable)
+            snprintf(cva, sizeof cva, "%.1f", (double)in.cva_deg);
+        else
+            snprintf(cva, sizeof cva, "none");
+        applog_write(&h->log, "POSTURE", "from=%s to=%s mode=%s pitch_deg=%s cva_deg=%s "
+                     "config_version=%u note=%s", posture_state_name(h->posture),
+                     posture_state_name(p), hub_mode_name(mode), pitch, cva, h->params_version,
+                     out.note[0] ? out.note : "-");
+    }
+    h->posture = p;
+    (void)applog_sync(&h->log); /* posture changes reach the disk at once */
+}
+
 static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_summary,
                     int64_t *next_health)
 {
@@ -402,6 +571,8 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
         h->mode_changes++;
         (void)applog_sync(&h->log); /* mode changes reach the disk at once */
     }
+    check_config(h);
+    run_fusion(h, now, m);
     if (now >= *next_summary && h->summaries_suspended) {
         h->suppressed_1h++;
         *next_summary = next_period(*next_summary, now, HUB_SUMMARY_S);
@@ -409,14 +580,20 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
         applog_write(&h->log, "HUB_SUMMARY",
                      "mode=%s imu=%s imu_msgs=%llu imu_rejects=%llu imu_gaps=%llu "
                      "cam=%s cam_msgs=%llu cam_rejects=%llu cam_gaps=%llu "
-                     "sup=%s sup_msgs=%llu sup_rejects=%llu",
+                     "sup=%s sup_msgs=%llu sup_rejects=%llu posture=%s good_s=%llu "
+                     "slouch_s=%llu away_s=%llu unknown_s=%llu",
                      hub_mode_name(h->mode), hub_source_why(&imu->st, now),
                      (unsigned long long)imu->st.msgs, (unsigned long long)imu->st.rejects,
                      (unsigned long long)imu->st.seq_gaps, hub_source_why(&cam->st, now),
                      (unsigned long long)cam->st.msgs, (unsigned long long)cam->st.rejects,
                      (unsigned long long)cam->st.seq_gaps,
                      sup->fd >= 0 ? "connected" : "disconnected",
-                     (unsigned long long)sup->st.msgs, (unsigned long long)sup->st.rejects);
+                     (unsigned long long)sup->st.msgs, (unsigned long long)sup->st.rejects,
+                     posture_state_name(h->posture),
+                     (unsigned long long)h->posture_s[POSTURE_GOOD],
+                     (unsigned long long)h->posture_s[POSTURE_SLOUCH],
+                     (unsigned long long)h->posture_s[POSTURE_AWAY],
+                     (unsigned long long)h->posture_s[POSTURE_UNKNOWN]);
         *next_summary = next_period(*next_summary, now, HUB_SUMMARY_S);
     }
     if (now >= *next_health) {
@@ -446,6 +623,7 @@ static int setup_timer_and_signals(struct hub *h)
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
+    sigaddset(&mask, SIGHUP); /* reload the settings file */
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
         return -1;
     h->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
@@ -484,9 +662,11 @@ static void close_all(struct hub *h)
 
 static void usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s [--run-dir DIR] [--log PATH]\n"
+    fprintf(stderr, "usage: %s [--run-dir DIR] [--log PATH] [--config PATH]\n"
                     "  --run-dir DIR       socket directory (default %s)\n"
                     "  --log PATH          application log (default ./%s)\n"
+                    "  --config PATH       posture tolerance settings, reloaded when saved\n"
+                    "                      (default " POSTURE_CONFIG_DEFAULT ")\n"
                     "testing only (the service uses the defaults):\n"
                     "  --health-s N        disk/thermal check and HEALTH period (default %d)\n"
                     "  --disk-warn-pct P   free-disk warning level (default %.0f)\n"
@@ -500,6 +680,7 @@ int main(int argc, char **argv)
     static const struct option opts[] = {
         { "run-dir", required_argument, NULL, 'r' },
         { "log", required_argument, NULL, 'l' },
+        { "config", required_argument, NULL, 'c' },
         { "health-s", required_argument, NULL, 'H' },
         { "disk-warn-pct", required_argument, NULL, 'D' },
         { "thermal-warn-c", required_argument, NULL, 'T' },
@@ -519,6 +700,10 @@ int main(int argc, char **argv)
     h.health_s = HUB_HEALTH_S;
     h.disk_warn_pct = HUB_DISK_WARN_PCT;
     h.thermal_warn_c = HUB_THERMAL_WARN_C;
+    h.config_path = POSTURE_CONFIG_DEFAULT;
+    posture_params_clear(&h.params);
+    fusion_init(&h.fus);
+    h.posture = POSTURE_UNKNOWN;
     h.links[MSG_SRC_IMU] = (struct hub_link){ .sock_name = "imu.sock", .proc = "imu_proc",
                                               .label = "imu", .src = MSG_SRC_IMU,
                                               .listen_fd = -1, .fd = -1 };
@@ -531,10 +716,13 @@ int main(int argc, char **argv)
                                               .label = "sup", .src = MSG_SRC_SUP,
                                               .listen_fd = -1, .fd = -1 };
 
-    while ((opt = getopt_long(argc, argv, "r:l:H:D:T:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "r:l:c:H:D:T:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'r':
             run_dir = optarg;
+            break;
+        case 'c':
+            h.config_path = optarg;
             break;
         case 'l':
             log_path = optarg;
@@ -630,11 +818,12 @@ int main(int argc, char **argv)
     next_health = start + h.health_s * NS_PER_S;
     applog_write(&h.log, "HUB_START",
                  "ver=%d pid=%ld run_dir=%s stale_ms=%lld mode=%s log_cap=%lld heartbeat=%s "
-                 "health_s=%lld disk_warn_pct=%.1f thermal_warn_c=%.1f",
+                 "health_s=%lld disk_warn_pct=%.1f thermal_warn_c=%.1f config=%s",
                  MSG_VERSION, (long)getpid(), run_dir, (long long)(HUB_STALE_NS / NS_PER_MS),
                  hub_mode_name(h.mode), (long long)h.log.cap, h.hb.fd >= 0 ? "on" : "off",
-                 (long long)h.health_s, h.disk_warn_pct, h.thermal_warn_c);
+                 (long long)h.health_s, h.disk_warn_pct, h.thermal_warn_c, h.config_path);
     run_checks(&h, start, start, 0); /* a full disk or hot board shows up at boot */
+    load_config(&h, "start");
 
     while (!stop) {
         struct epoll_event evs[HUB_MAX_EVENTS];
@@ -669,7 +858,11 @@ int main(int argc, char **argv)
             case TAG_SIGNAL: {
                 struct signalfd_siginfo si;
 
-                if (read(h.sfd, &si, sizeof si) == (ssize_t)sizeof si)
+                if (read(h.sfd, &si, sizeof si) != (ssize_t)sizeof si)
+                    break;
+                if (si.ssi_signo == SIGHUP)
+                    load_config(&h, "sighup");
+                else
                     stop = 1;
                 break;
             }
@@ -684,9 +877,10 @@ int main(int argc, char **argv)
     for (int i = 0; i < HUB_NLINKS; i++)
         if (h.links[i].fd >= 0)
             read_conn(&h, i);
-    applog_write(&h.log, "HUB_STOP", "reason=%s mode=%s mode_changes=%llu log_failures=%lu",
-                 exit_code ? "fatal" : "signal", hub_mode_name(h.mode),
-                 (unsigned long long)h.mode_changes, h.log.write_failures);
+    applog_write(&h.log, "HUB_STOP", "reason=%s mode=%s mode_changes=%llu posture=%s "
+                 "log_failures=%lu", exit_code ? "fatal" : "signal", hub_mode_name(h.mode),
+                 (unsigned long long)h.mode_changes, posture_state_name(h.posture),
+                 h.log.write_failures);
 out:
     close_all(&h);
     applog_close(&h.log);
