@@ -48,7 +48,7 @@ BINS         := supervisor hub imu_proc cam_proc
 
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
-.PHONY: all test asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
+.PHONY: all test test-signed-lean asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
         install uninstall
 
 all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc
@@ -120,6 +120,16 @@ test: $(TESTS)
 # detector, written before the implementation (tests/test_purple_pair.c).
 $(BUILD)/test_purple_pair: $(call obj,tests/test_purple_pair.c src/cam_proc/posture_detect.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+# Specification tests for the proposed signed lean measure (lean_deg), written
+# before the implementation, so expected to FAIL until it exists; kept out of
+# `test` so the normal checks stay green. Once they pass, add
+# $(BUILD)/test_signed_lean to TESTS and remove this comment and target.
+$(BUILD)/test_signed_lean: $(call obj,tests/test_signed_lean.c src/cam_proc/posture_detect.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+test-signed-lean: $(BUILD)/test_signed_lean
+	./$(BUILD)/test_signed_lean
 
 # The detector's own built-in self-test (the -DPOSTURE_TEST block at the end of
 # src/cam_proc/posture_detect.c), built from that one file.
