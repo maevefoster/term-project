@@ -3,7 +3,7 @@
 AI use on posture-coach, as planned in DESIGN.md ("AI-use plan"). Tool: Claude Code (Anthropic), desktop app, working
 in this repository under the rules in `CLAUDE.md`.
 
-**Coverage.** This log covers Maeve's Claude Code session `1402ab14` (70 prompts, 2026-10-28 to 2026-12-06). Prompts
+**Coverage.** This log covers Maeve's Claude Code session `1402ab14` (90 prompts, 2026-10-28 to 2026-12-06). Prompts
 are summarized by phase; each entry says what was asked, what Claude produced, and what we checked or changed.
 Prompts from other sessions (for example Tiffany's) are not included here.
 
@@ -100,3 +100,53 @@ until those runs passed.
 - Where the benchmark results are (ignored by git, copied with `scp`), why the run should stay 30 minutes per
   configuration (the 0.01 % miss target needs about 180,000 slots), and what can be done before the full run.
 - This prompt log and the transcript copy outside the repository.
+
+## 8. Kill-trial tooling (2026-12-06, prompts 71-74)
+
+- **Asked:** commit and push the prompt log; then build the kill-trial script for mechanism E while the long tests
+  wait, with a plan first.
+- **Claude produced:** `tools/kill_trials.py` (kills only children of the running supervisor, random 65-95 s gaps,
+  waits until the target has run 61 s so the restart backoff has reset, records monotonic kill times to CSV),
+  `tools/kill_analyze.py` (detection and recovery times from the CRC-checked hub log, 9/10 pass rule, self-test) and
+  `make killtrials`.
+- **Checked/changed:** plan approved; committed locally. Not yet run on the Pi.
+
+## 9. Unattended overnight evaluation run (2026-12-06, prompts 75-77)
+
+- **Asked:** one larger script that runs all the long tests overnight with no one present, so results are ready at
+  the next work session.
+- **Claude produced:** `tools/overnight.sh` (setup, kill trials, jitter benchmark, resource monitoring and a summary
+  report, each phase under its own time limit, the service restarted at the end even on failure),
+  `tools/resmon.py` (per-process CPU% and RSS each minute plus temperature, with self-test) and `make overnight`,
+  which starts it as a transient systemd unit so it survives logging out.
+- **Checked/changed:** plan approved; committed locally. Not yet run on the Pi.
+
+## 10. Hub periodic checks (2026-12-06, prompts 78-80)
+
+- **Asked:** a plan for hub's periodic checks, then build it.
+- **Claude produced:** `src/hub/hub_checks.c` with unit tests: hourly disk check (below 10 % free removes the
+  rotated log and suspends optional summaries, resuming at 15 %), SoC temperature above 80 °C and throttling flags
+  logged only, and an hourly `HEALTH` record from hub and from the supervisor.
+- **Checked/changed:** thresholds from the design; the 15 % resume level was our decision. Committed locally;
+  not yet built on the Pi.
+
+## 11. Filter workbench (2026-12-06, prompts 81-85)
+
+- **Asked:** a workbench for developing the complementary filter (buzzer work deferred to the next day).
+- **Claude produced:** `imu_proc --record` (raw samples with measured timestamps and typed labels to CSV, never
+  the production log), `imu_replay.c` and `build/filter_replay`, which feed a recording through the filter seam and
+  write the output marked as replay, `make replay`, three synthetic fixtures (labeled SYNTHETIC) and a replay test.
+  Claude did not write the filter itself; the seam in `imu_filter.c` stays empty for Maeve.
+- **Checked/changed:** plan approved; committed and pushed. A "cannot lock ref" push error was our own push from
+  GitHub Desktop at the same moment; Claude confirmed the remote already matched.
+
+## 12. Remaining design elements and two gap fixes (2026-12-06, prompts 86-90)
+
+- **Asked:** a list of the design elements still to implement, split into before and after the overnight test;
+  then plans for two gaps it found.
+- **Claude produced:** the list (filter, fusion and calibration, buzzer, posture summaries, hub replay harness,
+  `posturectl`, `make soakcheck`, open decisions, final documents); then `cam_proc` lowering itself to nice 5 so it
+  cannot compete with the sampler, and hub syncing the log to disk every 10 s and immediately after important
+  records (mode changes, disk and thermal warnings, restarts), with a sync-failure count in `HEALTH` and a unit test.
+- **Checked/changed:** plans approved; committed locally, not yet built on the Pi. Prompt 90 asked for this update
+  to the log.
