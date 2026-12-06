@@ -26,7 +26,12 @@ because that is when the posture is still changing.
 Usage:
     python3 tools/posture_summary.py ~/posture_run3.txt
     python3 tools/posture_summary.py --skip 10 run_a.txt run_b.txt
+    python3 tools/posture_summary.py --baseline fwd_0cm --skip 5 --max-hold 16 sweep.txt
     python3 tools/posture_summary.py --selftest
+
+With --baseline LABEL it also prints, for every label, the share of settled
+readings that fall more than M degrees below the baseline (M from --margins).
+That is a measurement to help the team pick a threshold; it does not pick one.
 """
 import argparse
 import re
@@ -81,6 +86,7 @@ def summarize_hold(hold, skip):
         "secs": len(readings),
         "valid": len(valid),
         "mean_all": statistics.mean(valid) if valid else None,
+        "settled_vals": settled,
         "settled_n": len(settled),
         "settled_mean": statistics.mean(settled) if settled else None,
         "settled_min": min(settled) if settled else None,
@@ -92,7 +98,48 @@ def fmt(v, spec=".1f"):
     return "-" if v is None else format(v, spec)
 
 
-def print_report(name, holds, skip):
+def margin_rows(rows, baseline_label, margins):
+    """For each label: share of settled readings more than `margin` degrees
+    below the baseline (mean of the settled readings of the baseline holds).
+
+    This only measures; it does not choose a threshold. Returns
+    (baseline, [(label, n, mean_drop, [percent per margin])]) or (None, []).
+    """
+    base_vals = [v for r in rows if r["label"] == baseline_label for v in r["settled_vals"]]
+    if not base_vals:
+        return None, []
+    base = statistics.mean(base_vals)
+    labels = []
+    for r in rows:
+        if r["label"] not in labels:
+            labels.append(r["label"])
+    out = []
+    for label in labels:
+        vals = [v for r in rows if r["label"] == label for v in r["settled_vals"]]
+        if not vals:
+            continue
+        pcts = [100.0 * sum(1 for v in vals if v < base - m) / len(vals) for m in margins]
+        out.append((label, len(vals), base - statistics.mean(vals), pcts))
+    return base, out
+
+
+def print_margin_table(rows, baseline_label, margins):
+    base, table = margin_rows(rows, baseline_label, margins)
+    if base is None:
+        print(f"  margin table: no settled readings for baseline label '{baseline_label}'\n")
+        return
+    print(f"  baseline '{baseline_label}' = {base:.1f} deg (mean of its settled readings)")
+    print("  share of settled readings more than M degrees BELOW the baseline, one column per M "
+          "(measurement only; the threshold is a team decision):")
+    head = "".join(f"{'-' + format(m, 'g'):>7}" for m in margins)
+    print(f"  {'label':<24} {'secs':>5} {'avg drop':>9}{head}")
+    for label, n, drop, pcts in table:
+        cells = "".join(f"{p:>6.0f}%" for p in pcts)
+        print(f"  {label:<24} {n:>5} {drop:>9.1f}{cells}")
+    print()
+
+
+def print_report(name, holds, skip, baseline=None, margins=()):
     rows = [summarize_hold(h, skip) for h in holds]
     print(f"file: {name}")
     if not rows:
@@ -122,6 +169,8 @@ def print_report(name, holds, skip):
         print(f"  {label:<28} {len(rs):>5} {fmt(statistics.mean(means) if means else None):>7} "
               f"{rng:>15} {pct:>7}")
     print()
+    if baseline:
+        print_margin_table(rows, baseline, margins)
     return rows
 
 
@@ -158,6 +207,16 @@ def selftest():
     b = summarize_hold(holds[1], skip=8.0)
     assert b["secs"] == 10 and b["valid"] == 10 and b["settled_n"] == 2 and b["settled_mean"] == 40.0, b
     assert b["mean_all"] == 40.0, b
+    # margin table: baseline 70 everywhere except half of "dip" at 60
+    def hold(label, vals):
+        return {"label": label, "settled_vals": vals}
+    base, table = margin_rows([hold("base", [70.0] * 10), hold("dip", [70.0] * 5 + [60.0] * 5)],
+                              "base", [5.0, 15.0])
+    assert base == 70.0, base
+    by = {label: (n, drop, pcts) for label, n, drop, pcts in table}
+    assert by["base"] == (10, 0.0, [0.0, 0.0]), by["base"]
+    assert by["dip"][0] == 10 and abs(by["dip"][1] - 5.0) < 1e-9 and by["dip"][2] == [50.0, 0.0], by["dip"]
+    assert margin_rows([hold("x", [1.0])], "missing", [5.0]) == (None, [])
     print("posture_summary selftest: all checks passed")
 
 
@@ -169,8 +228,19 @@ def main(argv=None):
     p.add_argument("--max-hold", type=float, default=31.0,
                    help="ignore readings later than this many seconds after a hold starts "
                         "(default 31: the timer holds each posture for 30 s)")
+    p.add_argument("--baseline", metavar="LABEL",
+                   help="label of the upright/reference holds; adds a table of how often each label's "
+                        "readings fall more than M degrees below that baseline")
+    p.add_argument("--margins", default="3,5,8,10,12,15,20",
+                   help="comma-separated margins M in degrees for the --baseline table "
+                        "(default 3,5,8,10,12,15,20)")
     p.add_argument("--selftest", action="store_true", help="run the built-in self-test and exit")
     args = p.parse_args(argv)
+    try:
+        margins = [float(x) for x in args.margins.split(",") if x.strip()]
+    except ValueError:
+        print("posture_summary: --margins must be numbers like 3,5,8", file=sys.stderr)
+        return 2
 
     if args.selftest:
         selftest()
@@ -188,7 +258,7 @@ def main(argv=None):
             print(f"posture_summary: cannot read {name}: {e.strerror}", file=sys.stderr)
             status = 1
             continue
-        print_report(name, parse_hold_data(lines, args.max_hold), args.skip)
+        print_report(name, parse_hold_data(lines, args.max_hold), args.skip, args.baseline, margins)
     return status
 
 
