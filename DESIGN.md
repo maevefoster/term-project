@@ -341,3 +341,23 @@ From the M2 failure table and storage section; buzzer alerts are not part of thi
 
 ### Testing options
 `hub --health-s N --disk-warn-pct P --thermal-warn-c C` and `supervisor --health-s N` change the period and thresholds for tests by hand (e.g. `--disk-warn-pct 99` forces a disk warning). The service uses the defaults. `HUB_START` reports the values in use.
+
+## Filter workbench (record on the Pi, replay offline)
+
+Supports the student-written complementary filter: record real IMU motion once, then run `src/imu_proc/imu_filter.c` over the recording as often as needed, without the sensor. The workbench computes no angle of its own.
+
+### Recording (`imu_proc --record`)
+- `./build/imu_proc --record rec/NAME.csv [--record-secs N] [--record-label TEXT]`, by hand on the Pi with the service stopped (so only one program reads the sensor). `rec/` is ignored by git: recordings are the team's data.
+- Written by the main thread as it drains the ring (the SCHED_FIFO sampler is unchanged), flushed every 20 ms; about 6 KB/s.
+- Format: header comments, then `t_ns,ax,ay,az,temp,gx,gy,gz` rows: `t_ns` is `CLOCK_MONOTONIC` when the read finished (the time the live filter's dt comes from), the rest **raw** MPU-6050 counts (exact; scaled at replay with `mpu_scale()`).
+- Events in order as comment lines: `# open mono=…` when the sensor is (re)opened and `# absent mono=…` when it is lost.
+- **Labels:** while recording from a terminal, a typed line + Enter is stored as `# label mono=… text` (e.g. "tilt forward 30"). Not when stdin isn't a terminal.
+
+### Replay (`build/filter_replay REC.csv [OUT.csv]`)
+- Built by `make` / `make replay`; runs on the Pi or in WSL. Uses the same `imu_filter.c` and the same dt rule as `imu_proc`: dt is the time since the previous sample, and **0 for the first sample and the first after each `# open` or `# absent`**.
+- Output CSV: `t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,label` (t relative to the first sample; `pitch_deg` empty while the filter says invalid; `label` = latest label, commas made `;`). The first line marks the output as a **REPLAY**.
+- Malformed, out-of-range or out-of-order data lines are counted and skipped, never guessed; the count and the first line number are printed.
+- Results from recordings must be labeled replay wherever they are used as evidence (CLAUDE.md).
+
+### Fixtures
+`tools/make_imu_fixtures.py` writes SYNTHETIC recordings to `tests/fixtures/` (flat and still; a +10 °/s turn about Y with the accelerometer left unchanged, so gyro and accelerometer disagree on purpose; a 30 ms gap and a reconnect). They test the workbench, not posture. `tests/test_imu_replay.c` checks the parser and dt rule with a stand-in filter.

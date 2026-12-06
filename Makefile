@@ -7,6 +7,7 @@
 #   make memcheck-cam    run cam_proc under valgrind for MEMCHECK_SECS (Pi, live camera;
 #                        start build/hub first or its events only go to stderr)
 #   make camdebug        build build/cam_debug, the live marker debug viewer (Pi desktop, SDL2)
+#   make replay          build build/filter_replay (filter workbench; also on WSL)
 #   make boundarycheck   grep src/ for network, model and image-writing APIs
 #   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
 #   make killtrials      mechanism E kill trials on the Pi (service running; KILL_TRIALS=1 for a quick check)
@@ -34,13 +35,16 @@ CAM_SRC    := src/cam_proc/main.c src/cam_proc/v4l2_cap.c src/cam_proc/frame_sta
               src/cam_proc/markers.c src/cam_proc/posture_detect.c
 IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c \
               src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c
+REPLAY_SRC := tools/filter_replay.c src/imu_proc/imu_replay.c src/imu_proc/imu_filter.c \
+              src/imu_proc/mpu6050.c
 HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/common/msg.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
               $(BUILD)/test_mpu6050 $(BUILD)/test_msg $(BUILD)/test_hub_state $(BUILD)/test_ipc \
               $(BUILD)/test_sup_policy $(BUILD)/test_heartbeat \
               $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
-              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks
+              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks \
+              $(BUILD)/test_imu_replay
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
@@ -51,9 +55,19 @@ BINS         := supervisor hub imu_proc cam_proc
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
 .PHONY: all test asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
-        install uninstall killtrials overnight
+        install uninstall killtrials overnight replay
 
-all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc
+all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc $(BUILD)/filter_replay
+
+# Filter workbench: build/filter_replay REC.csv [OUT.csv] runs imu_filter.c
+# over an imu_proc --record recording (also builds on WSL; no hardware).
+replay: $(BUILD)/filter_replay
+
+$(BUILD)/filter_replay: $(call obj,$(REPLAY_SRC))
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_imu_replay: $(call obj,tests/test_imu_replay.c src/imu_proc/imu_replay.c src/imu_proc/mpu6050.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
