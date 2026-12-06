@@ -43,6 +43,9 @@ TS_FMT = "%Y-%m-%dT%H:%M:%S.%fZ"
 LINE_RE = re.compile(r"^(\S+)\s+(.*)$")
 LABEL_RE = re.compile(r"^LABEL\s+(\S+)")
 STATUS_RE = re.compile(r"\|\s*(OK|NO_USER)\s+CVA=(-?\d+(?:\.\d+)?)")
+# Tag centroids in the same line: EAR n=.. sig=.. at=(x,y) | NECK n=.. sig=.. at=(x,y)
+POS_RE = re.compile(r"EAR n=\d+ sig=[\d.]+ at=\((\d+),(\d+)\)\s*\|\s*"
+                    r"NECK n=\d+ sig=[\d.]+ at=\((\d+),(\d+)\)")
 BOUNDARY_LABELS = {"transition"}
 
 
@@ -59,7 +62,8 @@ def parse_ts(s):
 
 
 def parse_hold_data(lines, max_hold):
-    """Returns a list of holds: {label, start, readings=[(secs_into_hold, cva or None)]}."""
+    """Returns a list of holds:
+    {label, start, readings=[(secs_into_hold, cva or None, (ear_x, ear_y, neck_x, neck_y) or None)]}."""
     holds = []
     current = None
     for line in lines:
@@ -84,15 +88,27 @@ def parse_hold_data(lines, max_hold):
             dt = (t - current["start"]).total_seconds()
             if 0 <= dt <= max_hold:
                 cva = float(sm.group(2)) if sm.group(1) == "OK" else None
-                current["readings"].append((dt, cva))
+                pos = None
+                pm = POS_RE.search(rest)
+                if cva is not None and pm:
+                    pos = tuple(int(g) for g in pm.groups())
+                current["readings"].append((dt, cva, pos))
     return holds
 
 
 def summarize_hold(hold, skip):
     readings = hold["readings"]
-    valid = [c for _, c in readings if c is not None]
-    settled = [c for dt, c in readings if c is not None and dt >= skip]
+    valid = [c for _, c, _ in readings if c is not None]
+    settled = [c for dt, c, _ in readings if c is not None and dt >= skip]
+    # Signed tag offsets over the settled readings, in pixels: dx = ear.x - neck.x
+    # (the sign is the side of the neck tag the ear tag is on), dy = neck.y - ear.y
+    # (positive = ear tag above the neck tag).
+    poss = [p for dt, c, p in readings if c is not None and dt >= skip and p is not None]
+    dxs = [p[0] - p[2] for p in poss]
+    dys = [p[3] - p[1] for p in poss]
     return {
+        "settled_dx": statistics.mean(dxs) if dxs else None,
+        "settled_dy": statistics.mean(dys) if dys else None,
         "label": hold["label"],
         "start": hold["start"],
         "secs": len(readings),
@@ -158,14 +174,16 @@ def print_report(name, holds, skip, baseline=None, margins=()):
         print("  no labeled holds found (need LABEL lines other than 'transition')")
         return rows
     print(f"  settled = readings after the first {skip:g} s of each hold")
+    print("  dx = ear.x - neck.x and dy = neck.y - ear.y, settled means in pixels "
+          "(dx sign = which side of the neck tag the ear tag is on)")
     print(f"  {'#':>2} {'start':>8}  {'label':<28} {'secs':>4} {'valid':>5} {'valid%':>6} "
-          f"{'mean_all':>8} {'n':>3} {'settled':>8} {'range':>11}")
+          f"{'mean_all':>8} {'n':>3} {'settled':>8} {'range':>11} {'dx':>6} {'dy':>6}")
     for i, r in enumerate(rows, 1):
         pct = f"{100 * r['valid'] / r['secs']:.0f}%" if r["secs"] else "-"
         rng = "-" if r["settled_n"] == 0 else f"{r['settled_min']:.1f}-{r['settled_max']:.1f}"
         print(f"  {i:>2} {r['start'].strftime('%H:%M:%S'):>8}  {r['label']:<28} {r['secs']:>4} "
               f"{r['valid']:>5} {pct:>6} {fmt(r['mean_all']):>8} {r['settled_n']:>3} "
-              f"{fmt(r['settled_mean']):>8} {rng:>11}")
+              f"{fmt(r['settled_mean']):>8} {rng:>11} {fmt(r['settled_dx']):>6} {fmt(r['settled_dy']):>6}")
 
     by_label = {}
     for r in rows:
@@ -219,6 +237,17 @@ def selftest():
     b = summarize_hold(holds[1], skip=8.0)
     assert b["secs"] == 10 and b["valid"] == 10 and b["settled_n"] == 2 and b["settled_mean"] == 40.0, b
     assert b["mean_all"] == 40.0, b
+    # tag offsets: ear at (110,100), neck at (100,140) -> dx +10 (ear on the + side), dy +40 (ear above)
+    pos_lines = ["%s LABEL pos" % ts(200)]
+    for s in range(10):
+        pos_lines.append("%s purple=9 | EAR n=100 sig=5.0 at=(110,100) | NECK n=100 sig=5.0 at=(100,140) "
+                         "| OK CVA=76.0 reject=none" % ts(200 + s + 0.5))
+    pos_lines.append("%s purple=9 | NO_USER CVA=-1.0 reject=not-two-clusters" % ts(210.5))
+    ph = parse_hold_data(pos_lines, max_hold=31.0)
+    c = summarize_hold(ph[0], skip=5.0)
+    assert c["settled_dx"] == 10.0 and c["settled_dy"] == 40.0 and c["settled_n"] == 5, c
+    assert summarize_hold(holds[0], skip=8.0)["settled_dx"] is None   # no positions in those lines
+
     # timestamps with 3 or 9 fractional digits both parse
     assert parse_ts("2026-11-20T00:38:51.519Z").microsecond == 519000
     assert parse_ts("2026-11-20T00:38:51.519695780Z").microsecond == 519695
