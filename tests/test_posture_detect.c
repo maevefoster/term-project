@@ -10,7 +10,9 @@
  *   - test_green_high_hue_accepted is gone: green is no longer a marker (see
  *     test_green_and_blue_are_not_markers).
  *   - the very-dark-purple test uses V~0.16, and test_dim_purple_rejected
- *     (V~0.30) covers the tuned brightness minimum of 0.40 (DESIGN.md, item 7).
+ *     (V~0.30) covers the brightness minimum of 0.35 (DESIGN.md, items 7 and 9).
+ *   - test_pale_bright_purple_accepted and test_white_wall_is_not_a_tag cover the
+ *     low saturation minimum (0.18) tuned for darker and brighter spots.
  * Detailed two-tag behavior is specified in tests/test_purple_pair.c. */
 #include <math.h>
 #include <stdio.h>
@@ -40,12 +42,18 @@ static const uint8_t PY = 74, PU = 221, PV = 166;   /* purple (both tags) */
 static const uint8_t BLY = 41, BLU = 240, BLV = 110; /* blue: not a marker */
 
 /* Edge fixtures computed from the RGB values:
- *   purple at hue ~255:   RGB (64,0,255) -> inside the 250-320 hue range
+ *   purple at hue ~255:   RGB (64,0,255) -> inside the 248-308 hue range
  *   very dark purple:     RGB (20,0,41)  -> V~0.16, below any brightness minimum we use */
 static const uint8_t PLY = 57, PLU = 230, PLV = 138;   /* purple, hue ~255 */
 static const uint8_t DPY = 25, DPU = 143, DPV = 134;   /* very dark purple */
-/* Dim purple, RGB (38,0,77): V~0.30, below the tuned 0.40 brightness minimum. */
+/* Dim purple, RGB (38,0,77): V~0.30, below the 0.35 brightness minimum. */
 static const uint8_t DMY = 33, DMU = 156, DMV = 139;
+/* Pale, bright purple as read in a darker/brighter spot, RGB (186,175,224):
+ * hue ~253, S~0.22, V~0.88 (our clicks: hue 250-285, S 0.22-0.37). */
+static const uint8_t PBY = 174, PBU = 148, PBV = 129;
+/* Whitish wall with a slight cool cast, RGB (200,200,210): S~0.05 (our wall
+ * clicks read S 0.00-0.06). */
+static const uint8_t WLY = 189, WLU = 132, WLV = 127;
 
 static uint8_t g_frame[(W * 2 + PAD) * H]; /* large; keep off the stack */
 
@@ -209,11 +217,45 @@ static void test_dim_purple_rejected(void)
     posture_obs_t o;
 
     /* Tuned live: lowering the brightness minimum let dark noise pixels in, so
-     * the default minimum is 0.40 and a dim purple patch (V~0.30) is not a tag. */
+     * the default minimum is 0.35 and a dim purple patch (V~0.30) is not a tag. */
     posture_cfg_default(&cfg);
     fill_grey(g_frame, W * 2);
     square(g_frame, W * 2, 190, 100, PY, PU, PV);
     square(g_frame, W * 2, 150, 160, DMY, DMU, DMV);
+
+    CHECK(posture_detect(g_frame, W, H, &cfg, &o) == 0);
+    CHECK(o.status == POSTURE_NO_USER);
+}
+
+static void test_pale_bright_purple_accepted(void)
+{
+    posture_cfg_t cfg;
+    posture_obs_t o;
+
+    /* In a darker or brighter spot the webcam's auto-exposure makes the tags
+     * paler (saturation about 0.2-0.4); they must still be accepted. */
+    posture_cfg_default(&cfg);
+    fill_grey(g_frame, W * 2);
+    square(g_frame, W * 2, 190, 100, PBY, PBU, PBV);
+    square(g_frame, W * 2, 150, 160, PBY, PBU, PBV);
+
+    CHECK(posture_detect(g_frame, W, H, &cfg, &o) == 0);
+    CHECK(o.status == POSTURE_OK);
+    CHECK(o.ear.found && o.c7.found);
+    CHECK(fabsf(o.cva_deg - EXPECT_CVA) < 0.5f);
+}
+
+static void test_white_wall_is_not_a_tag(void)
+{
+    posture_cfg_t cfg;
+    posture_obs_t o;
+
+    /* A whitish wall patch (saturation about 0.05) must not become the
+     * second tag, even with the low saturation minimum. */
+    posture_cfg_default(&cfg);
+    fill_grey(g_frame, W * 2);
+    square(g_frame, W * 2, 190, 100, PY, PU, PV);
+    square(g_frame, W * 2, 150, 160, WLY, WLU, WLV);
 
     CHECK(posture_detect(g_frame, W, H, &cfg, &o) == 0);
     CHECK(o.status == POSTURE_NO_USER);
@@ -275,6 +317,8 @@ int main(void)
     test_purple_low_hue_accepted();
     test_very_dark_purple_rejected();
     test_dim_purple_rejected();
+    test_pale_bright_purple_accepted();
+    test_white_wall_is_not_a_tag();
     test_bad_args();
     test_markers_seam();
 
