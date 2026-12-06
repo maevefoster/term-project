@@ -31,7 +31,7 @@ static struct imu_rec rec_with(int64_t seq)
 
 static void test_basic(void)
 {
-    struct imu_rec r, out;
+    struct imu_rec r, out = rec_with(-1); /* initialized: CHECK doesn't stop on failure */
 
     imu_ring_init(&g_ring);
     CHECK(imu_ring_pop(&g_ring, &out) == 0);
@@ -45,7 +45,7 @@ static void test_basic(void)
 
 static void test_full_and_wrap(void)
 {
-    struct imu_rec r, out;
+    struct imu_rec r, out = rec_with(-1); /* initialized: CHECK doesn't stop on failure */
     int64_t expect = 0;
 
     imu_ring_init(&g_ring);
@@ -89,7 +89,7 @@ static void *producer(void *arg)
 static void test_two_threads(void)
 {
     pthread_t thr;
-    struct imu_rec out;
+    struct imu_rec out = rec_with(-1);
     int64_t last = -1;
     uint64_t popped = 0;
     int in_order = 1, done = 0;
