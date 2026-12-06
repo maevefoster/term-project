@@ -297,3 +297,30 @@ The Ctrl-C stop of a supervisor started by hand was not re-tested (same stop cod
 
 **Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, and anything
 needing the camera.
+
+## Mechanism C quick check: jitter benchmark, 60 s per configuration (2026-12-05, live, IMU only)
+
+**Live run on the Pi, not replay. A pipeline check, not the evaluation run:** the design asks for 30 minutes per
+configuration; this ran `make jitterbench BENCH_SECS=60` (commit c9f4766) with the posture-supervisor service stopped,
+as root, camera disconnected. Load was `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M` only (design: camera +
+stress-ng; deviation recorded in DESIGN.md, Step 3). No CPU pinning. Definitions: DESIGN.md, Step 3 ("Timing
+definitions"). Raw recordings in `bench/20261205-171128/` on the Pi (not in the repo).
+
+| Configuration | Wake-ups | Interval p50 / p99 / max (ms) | Jitter p99 (ms) | Wake latency p99 / max (ms) | Late > 1 ms | Gaps > 20 ms | Missed | Targets met |
+|---|---|---|---|---|---|---|---|---|
+| idle, default scheduler | 5992 | 9.999 / 10.151 / 12.510 | 0.447 | 0.233 / 2.639 | 16 | 0 | 0 (0 %) | 3/3 |
+| idle, SCHED_FIFO 80 | 5991 | 9.999 / 10.105 / 10.284 | 0.122 | 0.131 / 0.296 | 0 | 0 | 0 (0 %) | 3/3 |
+| load, default scheduler | 5987 | 10.000 / 15.971 / 27.151 | **7.091** | 6.576 / 16.990 | **706** | **17** | **5 (0.0834 %)** | **0/3** |
+| load, SCHED_FIFO 80 | 5991 | 10.000 / 10.210 / 10.309 | **0.228** | 0.291 / 0.440 | 0 | 0 | 0 (0 %) | **3/3** |
+
+Targets (SCHED_FIFO under load): p99 jitter ≤ 1 ms, no gap > 20 ms, deadline misses < 0.01 %.
+
+- Every run: no failed reads, no ring drops, no recording overflow. The FIFO runs reported `sched=fifo:80 rt_errno=0
+  mlock_errno=0`.
+- I2C burst read time (done − wake): p50 about 1.6 ms in every run (14 bytes at 100 kHz). Under load with the default
+  scheduler the read itself stretched to p99 6.6 ms, max 26.8 ms, because the thread was preempted during the read;
+  under FIFO p99 1.9 ms, max 2.5 ms.
+- **Finding (60 s only):** under load the default scheduler missed all three targets and SCHED_FIFO 80 met all three;
+  idle, both met them, with FIFO tighter (jitter p99 0.12 vs 0.45 ms, worst interval 10.3 vs 12.5 ms).
+
+**Not done:** the 30-minute runs, the loaded runs with the camera running, and repeat runs.

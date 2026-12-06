@@ -43,8 +43,11 @@ run() {
         spid=$!
         sleep 2
     fi
+    # stdout (the 10 Hz console line, when it is a terminal) is discarded so
+    # the run does no terminal output; events go to the .stderr file.
     "$BIN" --sched "$sched" --run-dir "$RUN_DIR" --bench "$OUT/$name.csv" \
-        --bench-secs "$SECS" --bench-label "$name load=$load" 2>"$OUT/$name.stderr" || true
+        --bench-secs "$SECS" --bench-label "$name load=$load" \
+        >/dev/null 2>"$OUT/$name.stderr" || true
     if [ -n "$spid" ]; then
         kill "$spid" 2>/dev/null || true
         wait "$spid" 2>/dev/null || true
