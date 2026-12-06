@@ -129,6 +129,13 @@ def fmt(v, spec=".1f"):
     return "-" if v is None else format(v, spec)
 
 
+def baseline_values(rows, baseline_label):
+    """Settled readings of every hold whose label is in `baseline_label`
+    (one label, or several joined by commas; pooled, not a mean of means)."""
+    wanted = {x.strip() for x in baseline_label.split(",") if x.strip()}
+    return [v for r in rows if r["label"] in wanted for v in r["settled_vals"]]
+
+
 def margin_rows(rows, baseline_label, margins):
     """For each label: share of settled readings more than `margin` degrees
     below the baseline (mean of the settled readings of the baseline holds).
@@ -136,7 +143,7 @@ def margin_rows(rows, baseline_label, margins):
     This only measures; it does not choose a threshold. Returns
     (baseline, [(label, n, mean_drop, [percent per margin])]) or (None, []).
     """
-    base_vals = [v for r in rows if r["label"] == baseline_label for v in r["settled_vals"]]
+    base_vals = baseline_values(rows, baseline_label)
     if not base_vals:
         return None, []
     base = statistics.mean(base_vals)
@@ -170,29 +177,40 @@ def print_margin_table(rows, baseline_label, margins):
     print()
 
 
-def run_share(seq, threshold, min_run):
-    """Percent of the valid readings in `seq` that sit inside a run of at least
-    `min_run` consecutive readings below `threshold`. A None reading (tags lost)
-    breaks a run. Returns None when there are no valid readings."""
+def run_counts(seq, threshold, min_run, gap=0):
+    """(inside, valid): how many of the valid readings in `seq` sit inside a run
+    of at least `min_run` readings below `threshold`. A run survives up to `gap`
+    consecutive lost (None) readings; each bridged gap counts toward the run's
+    length but not toward `inside`. A longer gap, or a reading at or above the
+    threshold, ends the run. With gap=0 any lost reading ends it."""
     valid = sum(1 for v in seq if v is not None)
-    if not valid:
-        return None
-    inside = 0
-    run = 0
-    for v in list(seq) + [None]:           # trailing None flushes the last run
+    inside = run_len = run_valid = pending = 0
+    for v in list(seq) + [float("inf")]:    # inf flushes the last run
         if v is not None and v < threshold:
-            run += 1
-            continue
-        if run >= min_run:
-            inside += run
-        run = 0
-    return 100.0 * inside / valid
+            if run_valid:
+                run_len += pending           # the gap was bridged
+            pending = 0
+            run_len += 1
+            run_valid += 1
+        elif v is None and run_valid and pending < gap:
+            pending += 1
+        else:
+            if run_len >= min_run:
+                inside += run_valid
+            run_len = run_valid = pending = 0
+    return inside, valid
 
 
-def dwell_rows(rows, baseline_label, margin, dwells):
+def run_share(seq, threshold, min_run, gap=0):
+    """run_counts as a percent of the valid readings, or None with no valid readings."""
+    inside, valid = run_counts(seq, threshold, min_run, gap)
+    return None if not valid else 100.0 * inside / valid
+
+
+def dwell_rows(rows, baseline_label, margin, dwells, gap=0):
     """Like margin_rows, but for one margin and several minimum run lengths.
     Runs never span holds. Returns (baseline, [(label, n, [percent per N])])."""
-    base_vals = [v for r in rows if r["label"] == baseline_label for v in r["settled_vals"]]
+    base_vals = baseline_values(rows, baseline_label)
     if not base_vals:
         return None, []
     base = statistics.mean(base_vals)
@@ -209,21 +227,21 @@ def dwell_rows(rows, baseline_label, margin, dwells):
             continue
         pcts = []
         for d in dwells:
-            inside = sum((run_share(r["settled_seq"], threshold, d) or 0.0) / 100.0
-                         * len(r["settled_vals"]) for r in holds)
+            inside = sum(run_counts(r["settled_seq"], threshold, d, gap)[0] for r in holds)
             pcts.append(100.0 * inside / n)
         out.append((label, n, pcts))
     return base, out
 
 
-def print_dwell_table(rows, baseline_label, margin, dwells):
-    base, table = dwell_rows(rows, baseline_label, margin, dwells)
+def print_dwell_table(rows, baseline_label, margin, dwells, gap=0):
+    base, table = dwell_rows(rows, baseline_label, margin, dwells, gap)
     if base is None:
         print(f"  dwell table: no settled readings for baseline label '{baseline_label}'\n")
         return
     print(f"  dwell: share of settled readings inside a run of at least N consecutive seconds more than "
-          f"{margin:g} deg below the baseline ({base:.1f}); a lost reading breaks the run "
-          "(measurement only; the dwell time is a team decision):")
+          f"{margin:g} deg below the baseline ({base:.1f}); "
+          + ("a run survives up to %d lost readings in a row" % gap if gap else "a lost reading breaks the run")
+          + " (measurement only; the dwell time is a team decision):")
     head = "".join(f"{'N>=' + format(d, 'd'):>7}" for d in dwells)
     print(f"  {'label':<24} {'secs':>5}{head}")
     for label, n, pcts in table:
@@ -232,7 +250,7 @@ def print_dwell_table(rows, baseline_label, margin, dwells):
     print()
 
 
-def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_margin=10.0):
+def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_margin=10.0, gap=0):
     rows = [summarize_hold(h, skip) for h in holds]
     print(f"file: {name}")
     if not rows:
@@ -267,7 +285,7 @@ def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_
     if baseline:
         print_margin_table(rows, baseline, margins)
         if dwells:
-            print_dwell_table(rows, baseline, dwell_margin, dwells)
+            print_dwell_table(rows, baseline, dwell_margin, dwells, gap)
     return rows
 
 
@@ -342,6 +360,21 @@ def selftest():
     got = {label: pcts for label, n, pcts in table}
     assert got["base"] == [0.0, 0.0, 0.0], got
     assert abs(got["x"][1] - 100 * 8 / 12) < 1e-9, got
+    # gap tolerance: a bridged gap counts toward run length but not toward the share
+    g = [70, 70, None, 70, 70]
+    assert run_share(g, 75.0, 4) == 0.0                       # gap 0: runs of 2 only
+    assert run_share(g, 75.0, 4, gap=1) == 100.0              # bridged: length 5, 4 valid
+    assert run_share(g, 75.0, 5, gap=1) == 100.0
+    assert run_share(g, 75.0, 6, gap=1) == 0.0
+    assert run_share([70, None, None, 70], 75.0, 2, gap=1) == 0.0   # two lost in a row ends it
+    assert run_share([70, None, None, 70], 75.0, 2, gap=2) == 100.0
+    assert run_share([70, None, 80, 70], 75.0, 2, gap=1) == 0.0     # a good reading ends it
+    assert run_counts([None, 70, 70], 75.0, 2, gap=3) == (2, 2)     # leading gap does not extend
+    _, t2 = dwell_rows([hold("base", [80.0] * 4), hold("g", g)], "base", 5.0, [4], gap=1)
+    assert t2 == [("base", 4, [0.0]), ("g", 4, [100.0])], t2
+    # pooled baseline of several labels
+    assert baseline_values([hold("a", [80.0, 80.0]), hold("b", [70.0, 70.0]), hold("c", [1.0])], "a, b") == [80.0, 80.0, 70.0, 70.0]
+    assert margin_rows([hold("a", [80.0]), hold("b", [70.0]), hold("c", [60.0])], "a,b", [5.0])[0] == 75.0
     print("posture_summary selftest: all checks passed")
 
 
@@ -354,7 +387,7 @@ def main(argv=None):
                    help="ignore readings later than this many seconds after a hold starts "
                         "(default 31: the timer holds each posture for 30 s)")
     p.add_argument("--baseline", metavar="LABEL",
-                   help="label of the upright/reference holds; adds a table of how often each label's "
+                   help="label of the upright/reference holds (several labels joined by commas are pooled, e.g. tall_start,tall_mid); adds a table of how often each label's "
                         "readings fall more than M degrees below that baseline")
     p.add_argument("--margins", default="3,5,8,10,12,15,20",
                    help="comma-separated margins M in degrees for the --baseline table "
@@ -365,6 +398,9 @@ def main(argv=None):
                         "--dwell-margin (e.g. 3,5,10)")
     p.add_argument("--dwell-margin", type=float, default=10.0,
                    help="margin in degrees below the baseline used by --dwell (default 10)")
+    p.add_argument("--gap", type=int, default=0,
+                   help="with --dwell: a run survives up to this many lost readings in a row "
+                        "(default 0: any lost reading ends the run)")
     p.add_argument("--selftest", action="store_true", help="run the built-in self-test and exit")
     args = p.parse_args(argv)
     try:
@@ -397,7 +433,7 @@ def main(argv=None):
             status = 1
             continue
         print_report(name, parse_hold_data(lines, args.max_hold), args.skip, args.baseline, margins,
-                     dwells, args.dwell_margin)
+                     dwells, args.dwell_margin, args.gap)
     return status
 
 
