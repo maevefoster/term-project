@@ -34,13 +34,13 @@ CAM_SRC    := src/cam_proc/main.c src/cam_proc/v4l2_cap.c src/cam_proc/frame_sta
               src/cam_proc/markers.c src/cam_proc/posture_detect.c
 IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c \
               src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c
-HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/common/msg.c
+HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/common/msg.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
               $(BUILD)/test_mpu6050 $(BUILD)/test_msg $(BUILD)/test_hub_state $(BUILD)/test_ipc \
               $(BUILD)/test_sup_policy $(BUILD)/test_heartbeat \
               $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
-              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats
+              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
@@ -85,6 +85,9 @@ $(BUILD)/test_rt_stats: $(call obj,tests/test_rt_stats.c src/imu_proc/rt_stats.c
 
 $(BUILD)/test_msg: $(call obj,tests/test_msg.c src/common/msg.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_hub_checks: $(call obj,tests/test_hub_checks.c src/hub/hub_checks.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/test_hub_state: $(call obj,tests/test_hub_state.c src/hub/hub_state.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@

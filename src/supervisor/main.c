@@ -40,7 +40,9 @@
 #include "msg.h"
 #include "sup_policy.h"
 #include "timeutil.h"
+#include "procstat.h"
 
+#define SUP_HEALTH_S       3600 /* design: hourly heartbeat record */
 #define SUP_TICK_NS        (100 * NS_PER_MS) /* watchdog and restart checks */
 #define SUP_SENSOR_DELAY_NS (500 * NS_PER_MS) /* start sensors after hub */
 #define SUP_STOP_GRACE_NS  (3 * NS_PER_S)    /* SIGTERM, then SIGKILL (team decision) */
@@ -71,6 +73,8 @@ struct sup {
     const char *run_dir;
     const char *log_path;
     int watchdog;
+    int64_t health_s;          /* HEALTH period (hourly) */
+    int64_t start_ns, next_health_ns;
     pid_t self;
     struct child kids[NCHILD];
 
@@ -406,6 +410,15 @@ static int on_tick(struct sup *s, int64_t now)
         }
     }
 
+    if (!s->stopping && now >= s->next_health_ns) {
+        sup_event(s, "HEALTH", "uptime_s=%lld rss_kb=%ld restarts=%u/%u/%u events_dropped=%llu "
+                  "watchdog=%s", (long long)((now - s->start_ns) / NS_PER_S), proc_rss_kb(),
+                  s->kids[0].restarts, s->kids[1].restarts, s->kids[2].restarts,
+                  (unsigned long long)s->q_dropped, s->watchdog ? "on" : "off");
+        s->next_health_ns += s->health_s * NS_PER_S;
+        if (s->next_health_ns <= now)
+            s->next_health_ns = now + s->health_s * NS_PER_S;
+    }
     flush_queue(s);
     return s->stopping ? stop_tick(s, now) : 0;
 }
@@ -475,8 +488,9 @@ static void usage(const char *argv0)
                     "  --run-dir DIR   socket directory, passed to all children (default %s)\n"
                     "  --log PATH      log file, passed to hub (default ./%s)\n"
                     "  --bin-dir DIR   where hub, imu_proc, cam_proc are (default: this program's dir)\n"
-                    "  --no-watchdog   don't kill children for missing heartbeats\n",
-            argv0, IPC_DEFAULT_RUN_DIR, SUP_DEFAULT_LOG);
+                    "  --no-watchdog   don't kill children for missing heartbeats\n"
+                    "  --health-s N    HEALTH record period, for testing (default %d)\n",
+            argv0, IPC_DEFAULT_RUN_DIR, SUP_DEFAULT_LOG, SUP_HEALTH_S);
 }
 
 int main(int argc, char **argv)
@@ -486,6 +500,7 @@ int main(int argc, char **argv)
         { "log", required_argument, NULL, 'l' },
         { "bin-dir", required_argument, NULL, 'b' },
         { "no-watchdog", no_argument, NULL, 'n' },
+        { "health-s", required_argument, NULL, 'H' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -500,9 +515,10 @@ int main(int argc, char **argv)
     s.run_dir = IPC_DEFAULT_RUN_DIR;
     s.log_path = SUP_DEFAULT_LOG;
     s.watchdog = 1;
+    s.health_s = SUP_HEALTH_S;
     s.epfd = s.sfd = s.tfd = -1;
 
-    while ((opt = getopt_long(argc, argv, "r:l:b:nh", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "r:l:b:nH:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'r':
             s.run_dir = optarg;
@@ -515,6 +531,13 @@ int main(int argc, char **argv)
             break;
         case 'n':
             s.watchdog = 0;
+            break;
+        case 'H':
+            s.health_s = strtoll(optarg, NULL, 10);
+            if (s.health_s <= 0) {
+                usage(argv[0]);
+                return 2;
+            }
             break;
         case 'h':
             usage(argv[0]);
@@ -548,6 +571,8 @@ int main(int argc, char **argv)
     }
 
     now = mono_ns();
+    s.start_ns = now;
+    s.next_health_ns = now + s.health_s * NS_PER_S;
     sup_event(&s, "SUP_START", "ver=%d pid=%ld bin_dir=%s run_dir=%s watchdog=%s",
               MSG_VERSION, (long)s.self, bin_dir, s.run_dir, s.watchdog ? "on" : "off");
     /* hub first, so the sensors' first events have somewhere to go. */

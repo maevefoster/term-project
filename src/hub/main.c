@@ -15,6 +15,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/file.h>
@@ -27,6 +28,7 @@
 
 #include "applog.h"
 #include "heartbeat.h"
+#include "hub_checks.h"
 #include "hub_state.h"
 #include "ipc_client.h"
 #include "msg.h"
@@ -71,6 +73,13 @@ struct hub {
     struct hub_link links[HUB_NLINKS];
     enum hub_mode mode;
     uint64_t mode_changes;
+
+    /* Periodic checks (Step 5): disk, temperature, hourly HEALTH. */
+    int64_t health_s;
+    double disk_warn_pct, thermal_warn_c;
+    char log_dir[APPLOG_PATH_MAX];
+    int summaries_suspended;   /* low disk: optional summaries not written */
+    uint64_t events_1h, absent_1h, restarts_1h, watchdog_1h, suppressed_1h;
 };
 
 static int epoll_add(int epfd, int fd, uint32_t tag)
@@ -225,6 +234,24 @@ static void handle_msg(struct hub *h, struct hub_link *l, const void *buf, size_
         struct msg_event e;
 
         memcpy(&e, buf, sizeof e);
+        h->events_1h++;
+        switch (hub_classify_event(e.name)) {
+        case HUB_EV_ABSENT:
+            h->absent_1h++;
+            break;
+        case HUB_EV_RESTART:
+            h->restarts_1h++;
+            break;
+        case HUB_EV_WATCHDOG:
+            h->watchdog_1h++;
+            break;
+        case HUB_EV_OTHER:
+            break;
+        }
+        if (h->summaries_suspended && hub_is_optional_summary(e.name)) {
+            h->suppressed_1h++; /* low disk: optional summaries are not written */
+            break;
+        }
         applog_write_as(&h->log, l->proc, e.name, "%s", e.body);
         break;
     }
@@ -261,6 +288,91 @@ static void read_conn(struct hub *h, int i)
     }
 }
 
+static int64_t next_period(int64_t deadline, int64_t now, int64_t period_s)
+{
+    deadline += period_s * NS_PER_S;
+    return deadline > now ? deadline : now + period_s * NS_PER_S;
+}
+
+/* Disk and temperature checks (at start-up and hourly), and with_health the
+ * hourly HEALTH record, which then starts a new hour of event counts. */
+static void run_checks(struct hub *h, int64_t now, int64_t start, int with_health)
+{
+    struct hub_link *imu = &h->links[MSG_SRC_IMU];
+    struct hub_link *cam = &h->links[MSG_SRC_CAM];
+    struct hub_link *sup = &h->links[MSG_SRC_SUP];
+    double free_pct = -1.0, temp_c = 0.0;
+    uint64_t free_mb = 0;
+    unsigned long throttled = 0;
+    int have_temp, have_thr;
+    char thr[24], temp[16];
+
+    if (hub_disk_free(h->log_dir, &free_pct, &free_mb) < 0) {
+        applog_write(&h->log, "HUB_ERROR", "op=statvfs dir=%s errno=%d", h->log_dir, errno);
+        free_pct = -1.0;
+    } else {
+        switch (hub_disk_decide(free_pct, h->summaries_suspended, h->disk_warn_pct,
+                                HUB_DISK_RESUME_PCT)) {
+        case HUB_DISK_WARN: {
+            /* Only hub's own rotated log is ever deleted. */
+            const char *deleted = "none";
+
+            if (unlink(h->log.rot_path) == 0)
+                deleted = h->log.rot_path;
+            else if (errno != ENOENT)
+                applog_write(&h->log, "HUB_ERROR", "op=unlink path=%s errno=%d",
+                             h->log.rot_path, errno);
+            h->summaries_suspended = 1;
+            applog_write(&h->log, "DISK_WARN",
+                         "dir=%s free_pct=%.1f free_mb=%llu warn_pct=%.1f deleted=%s "
+                         "summaries=suspended", h->log_dir, free_pct,
+                         (unsigned long long)free_mb, h->disk_warn_pct, deleted);
+            break;
+        }
+        case HUB_DISK_RESUME:
+            h->summaries_suspended = 0;
+            applog_write(&h->log, "DISK_OK", "dir=%s free_pct=%.1f free_mb=%llu summaries=resumed",
+                         h->log_dir, free_pct, (unsigned long long)free_mb);
+            break;
+        case HUB_DISK_NONE:
+            break;
+        }
+    }
+
+    have_temp = hub_read_temp_c(HUB_THERMAL_PATH, &temp_c) == 0;
+    have_thr = hub_read_throttled(HUB_THROTTLED_PATH, &throttled) == 0;
+    if (have_temp)
+        snprintf(temp, sizeof temp, "%.1f", temp_c);
+    else
+        snprintf(temp, sizeof temp, "unknown");
+    if (have_thr)
+        snprintf(thr, sizeof thr, "0x%lx", throttled);
+    else
+        snprintf(thr, sizeof thr, "unknown");
+    if (have_temp && hub_thermal_warn(temp_c, h->thermal_warn_c))
+        applog_write(&h->log, "THERMAL_WARN", "temp_c=%s warn_c=%.1f throttled=%s", temp,
+                     h->thermal_warn_c, thr);
+
+    if (!with_health)
+        return;
+    applog_write(&h->log, "HEALTH",
+                 "uptime_s=%lld rss_kb=%ld mode=%s mode_changes=%llu imu=%s cam=%s sup=%s "
+                 "disk_free_pct=%.1f temp_c=%s throttled=%s summaries=%s events_1h=%llu "
+                 "absent_1h=%llu restarts_1h=%llu watchdog_1h=%llu suppressed_1h=%llu "
+                 "rejects=%llu gaps=%llu log_failures=%lu",
+                 (long long)((now - start) / NS_PER_S), proc_rss_kb(), hub_mode_name(h->mode),
+                 (unsigned long long)h->mode_changes, hub_source_why(&imu->st, now),
+                 hub_source_why(&cam->st, now), sup->fd >= 0 ? "connected" : "disconnected",
+                 free_pct, temp, thr, h->summaries_suspended ? "suspended" : "on",
+                 (unsigned long long)h->events_1h, (unsigned long long)h->absent_1h,
+                 (unsigned long long)h->restarts_1h, (unsigned long long)h->watchdog_1h,
+                 (unsigned long long)h->suppressed_1h,
+                 (unsigned long long)(imu->st.rejects + cam->st.rejects + sup->st.rejects),
+                 (unsigned long long)(imu->st.seq_gaps + cam->st.seq_gaps + sup->st.seq_gaps),
+                 h->log.write_failures);
+    h->events_1h = h->absent_1h = h->restarts_1h = h->watchdog_1h = h->suppressed_1h = 0;
+}
+
 static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_summary,
                     int64_t *next_health)
 {
@@ -279,7 +391,10 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
         h->mode = m;
         h->mode_changes++;
     }
-    if (now >= *next_summary) {
+    if (now >= *next_summary && h->summaries_suspended) {
+        h->suppressed_1h++;
+        *next_summary = next_period(*next_summary, now, HUB_SUMMARY_S);
+    } else if (now >= *next_summary) {
         applog_write(&h->log, "HUB_SUMMARY",
                      "mode=%s imu=%s imu_msgs=%llu imu_rejects=%llu imu_gaps=%llu "
                      "cam=%s cam_msgs=%llu cam_rejects=%llu cam_gaps=%llu "
@@ -291,19 +406,11 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
                      (unsigned long long)cam->st.seq_gaps,
                      sup->fd >= 0 ? "connected" : "disconnected",
                      (unsigned long long)sup->st.msgs, (unsigned long long)sup->st.rejects);
-        *next_summary += HUB_SUMMARY_S * NS_PER_S;
-        if (*next_summary <= now)
-            *next_summary = now + HUB_SUMMARY_S * NS_PER_S;
+        *next_summary = next_period(*next_summary, now, HUB_SUMMARY_S);
     }
     if (now >= *next_health) {
-        applog_write(&h->log, "HEALTH",
-                     "uptime_s=%lld rss_kb=%ld mode=%s mode_changes=%llu log_failures=%lu",
-                     (long long)((now - start) / NS_PER_S), proc_rss_kb(),
-                     hub_mode_name(h->mode), (unsigned long long)h->mode_changes,
-                     h->log.write_failures);
-        *next_health += HUB_HEALTH_S * NS_PER_S;
-        if (*next_health <= now)
-            *next_health = now + HUB_HEALTH_S * NS_PER_S;
+        run_checks(h, now, start, 1);
+        *next_health = next_period(*next_health, now, h->health_s);
     }
 }
 
@@ -361,9 +468,14 @@ static void close_all(struct hub *h)
 static void usage(const char *argv0)
 {
     fprintf(stderr, "usage: %s [--run-dir DIR] [--log PATH]\n"
-                    "  --run-dir DIR  socket directory (default %s)\n"
-                    "  --log PATH     application log (default ./%s)\n",
-            argv0, IPC_DEFAULT_RUN_DIR, HUB_DEFAULT_LOG);
+                    "  --run-dir DIR       socket directory (default %s)\n"
+                    "  --log PATH          application log (default ./%s)\n"
+                    "testing only (the service uses the defaults):\n"
+                    "  --health-s N        disk/thermal check and HEALTH period (default %d)\n"
+                    "  --disk-warn-pct P   free-disk warning level (default %.0f)\n"
+                    "  --thermal-warn-c C  temperature warning level (default %.0f)\n",
+            argv0, IPC_DEFAULT_RUN_DIR, HUB_DEFAULT_LOG, HUB_HEALTH_S, HUB_DISK_WARN_PCT,
+            HUB_THERMAL_WARN_C);
 }
 
 int main(int argc, char **argv)
@@ -371,6 +483,9 @@ int main(int argc, char **argv)
     static const struct option opts[] = {
         { "run-dir", required_argument, NULL, 'r' },
         { "log", required_argument, NULL, 'l' },
+        { "health-s", required_argument, NULL, 'H' },
+        { "disk-warn-pct", required_argument, NULL, 'D' },
+        { "thermal-warn-c", required_argument, NULL, 'T' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -384,6 +499,9 @@ int main(int argc, char **argv)
     memset(&h, 0, sizeof h);
     h.epfd = h.tfd = h.sfd = h.lock_fd = -1;
     h.mode = HUB_MODE_NO_SENSORS;
+    h.health_s = HUB_HEALTH_S;
+    h.disk_warn_pct = HUB_DISK_WARN_PCT;
+    h.thermal_warn_c = HUB_THERMAL_WARN_C;
     h.links[MSG_SRC_IMU] = (struct hub_link){ .sock_name = "imu.sock", .proc = "imu_proc",
                                               .label = "imu", .src = MSG_SRC_IMU,
                                               .listen_fd = -1, .fd = -1 };
@@ -396,13 +514,26 @@ int main(int argc, char **argv)
                                               .label = "sup", .src = MSG_SRC_SUP,
                                               .listen_fd = -1, .fd = -1 };
 
-    while ((opt = getopt_long(argc, argv, "r:l:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "r:l:H:D:T:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'r':
             run_dir = optarg;
             break;
         case 'l':
             log_path = optarg;
+            break;
+        case 'H':
+            h.health_s = strtoll(optarg, NULL, 10);
+            if (h.health_s <= 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
+        case 'D':
+            h.disk_warn_pct = strtod(optarg, NULL);
+            break;
+        case 'T':
+            h.thermal_warn_c = strtod(optarg, NULL);
             break;
         case 'h':
             usage(argv[0]);
@@ -444,6 +575,20 @@ int main(int argc, char **argv)
         }
     }
 
+    {
+        /* The disk check looks at the filesystem holding the log. */
+        char *slash;
+
+        memcpy(h.log_dir, h.log.path, sizeof h.log_dir);
+        slash = strrchr(h.log_dir, '/');
+        if (!slash)
+            snprintf(h.log_dir, sizeof h.log_dir, ".");
+        else if (slash == h.log_dir)
+            slash[1] = '\0';
+        else
+            *slash = '\0';
+    }
+
     h.epfd = epoll_create1(EPOLL_CLOEXEC);
     if (h.epfd < 0 || setup_timer_and_signals(&h) < 0) {
         applog_write(&h.log, "HUB_FATAL", "op=setup errno=%d", errno);
@@ -465,11 +610,14 @@ int main(int argc, char **argv)
     heartbeat_init(&h.hb, "hub");
     start = mono_ns();
     next_summary = start + HUB_SUMMARY_S * NS_PER_S;
-    next_health = start + HUB_HEALTH_S * NS_PER_S;
+    next_health = start + h.health_s * NS_PER_S;
     applog_write(&h.log, "HUB_START",
-                 "ver=%d pid=%ld run_dir=%s stale_ms=%lld mode=%s log_cap=%lld heartbeat=%s",
+                 "ver=%d pid=%ld run_dir=%s stale_ms=%lld mode=%s log_cap=%lld heartbeat=%s "
+                 "health_s=%lld disk_warn_pct=%.1f thermal_warn_c=%.1f",
                  MSG_VERSION, (long)getpid(), run_dir, (long long)(HUB_STALE_NS / NS_PER_MS),
-                 hub_mode_name(h.mode), (long long)h.log.cap, h.hb.fd >= 0 ? "on" : "off");
+                 hub_mode_name(h.mode), (long long)h.log.cap, h.hb.fd >= 0 ? "on" : "off",
+                 (long long)h.health_s, h.disk_warn_pct, h.thermal_warn_c);
+    run_checks(&h, start, start, 0); /* a full disk or hot board shows up at boot */
 
     while (!stop) {
         struct epoll_event evs[HUB_MAX_EVENTS];

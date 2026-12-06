@@ -229,7 +229,7 @@ hub writes `posture.log` (`--log` overrides) with `applog.c`. Sensor events keep
 - `HUB_CLIENT source=imu|cam state=connected|disconnected reason=eof|replaced|recv_error`.
 - `HUB_MODE from=… to=… imu=<why> cam=<why>`, only on change. `<why>` is `ok`, `disconnected`, `no_data`, `stale`, a status (`ABSENT`, `NO_MARKERS`) or `no_cva`. This is the failure table's `-> DEGRADED(...)`.
 - `HUB_SUMMARY` every minute: mode, and per source its state, messages, rejects and seq gaps. Posture time summaries come with fusion.
-- `HEALTH` hourly: uptime, RSS, mode, mode changes, log write failures.
+- `HEALTH` hourly: uptime, RSS, mode, mode changes, log write failures (extended in Step 5, "Hub periodic checks").
 - `HUB_REJECT` as above.
 
 Hub's event timestamps are when hub wrote them; the sender's own time is in the message header but is not logged.
@@ -318,3 +318,26 @@ Shared by `rt_stats.c` (live) and `tools/jitter_stats.py` (benchmark files):
 - `tools/jitterbench.sh` (run by `make jitterbench`, on the Pi, as root via sudo so both schedulers run with the same privileges, service stopped so nothing else uses the I2C bus) runs four configurations of `BENCH_SECS` (default 1800 s) each: default scheduler and FIFO, idle and under `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M`, then prints the comparison with `tools/jitter_stats.py`.
 - **Deviation:** the design's load is camera + `stress-ng`. While the camera is unplugged the load is `stress-ng` only; the loaded runs are to be repeated with the camera.
 - No CPU pinning (team decision); a pinned FIFO run is optional extra evidence.
+
+## Step 5 (part): hub periodic checks
+
+From the M2 failure table and storage section; buzzer alerts are not part of this.
+
+### Disk (at start-up and hourly)
+- `statvfs` on the folder holding the log (`/var/lib/posture` under the service): free % and free MB available to unprivileged users.
+- **Below 10 % free** (M2): hub deletes **only its own rotated log** (`posture.log.1`), logs `DISK_WARN dir= free_pct= free_mb= warn_pct= deleted=posture.log.1|none summaries=suspended`, and **suspends the optional summaries**: it stops writing `HUB_SUMMARY`, `IMU_SUMMARY` and `CAM_SUMMARY` (counted as `suppressed_1h`). Everything else is still written: `HEALTH`, mode changes, ABSENT/reconnect events, supervisor events, warnings. While still below 10 %, each check warns again.
+- **Back at 15 % or more** (team decision; the gap stops it flipping): `DISK_OK ... summaries=resumed`.
+- With the log capped at 5 MiB plus one rotated copy, hub's own files cannot fill the disk; if the disk is full, something else filled it, and hub warns but never deletes other files (team decision).
+
+### Temperature (at start-up and hourly)
+- `/sys/class/thermal/thermal_zone0/temp`, and the firmware's throttle flags from `/sys/devices/platform/soc/soc:firmware/get_throttled` when readable.
+- **Above 80 °C** (M2): `THERMAL_WARN temp_c= warn_c= throttled=`, logged only; nothing is throttled or shut down (M2).
+
+### Hourly HEALTH records (liveness, RSS, event counts)
+- **hub:** uptime, RSS, mode, mode changes, imu/cam/sup state, `disk_free_pct`, `temp_c`, `throttled`, `summaries=on|suspended`, and for the past hour `events_1h`, `absent_1h` (`*_ABSENT`), `restarts_1h` (`SUP_RESTART`), `watchdog_1h` (`SUP_WATCHDOG`), `suppressed_1h`; total rejects and gaps; log write failures.
+- **supervisor** (new): uptime, RSS, restarts per child (hub/imu/cam), dropped queued events, watchdog on/off.
+- **imu_proc, cam_proc:** their own hourly `HEALTH` (RSS and totals), as before.
+- Per-minute CPU % and RSS per process are measured by `tools/resmon.py` during evaluation runs (`make overnight`), not written to the production log (team decision: about 6,000 extra lines a day).
+
+### Testing options
+`hub --health-s N --disk-warn-pct P --thermal-warn-c C` and `supervisor --health-s N` change the period and thresholds for tests by hand (e.g. `--disk-warn-pct 99` forces a disk warning). The service uses the defaults. `HUB_START` reports the values in use.
