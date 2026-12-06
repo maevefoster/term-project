@@ -134,6 +134,7 @@ This section was written while our MPU-6050 boards were defective, so it covers 
 - Each dequeue waits at most 1 s (`poll`). A timeout is a stall. 5 consecutive stalls close the device, report `CAM_ABSENT op=stall`, and reopen it immediately.
 - Unplug (`ENODEV`/`EIO`/`ENOENT`/`ENXIO`/`EBUSY`, or `POLLERR`) closes the device, logs `CAM_ABSENT` once, and retries every 5 s. Failed retries are counted in `CAM_SUMMARY`, not logged one by one. Reconnecting logs `CAM_RECONNECTED down_ms=…`.
 - A wrong device or unsupported format is `CAM_FATAL`: the process exits 1.
+- **Priority:** `cam_proc` sets itself to nice 5 at start-up (M2 diagram: `SCHED_OTHER`, nice 5), so under CPU load image work gives way to hub and `imu_proc`. Lowering priority needs no privilege; `CAM_START` reports the nice value read back, and a failure is logged as `CAM_NICE_FAILED` (the camera still runs).
 
 ### Log format
 One record per line:
@@ -144,6 +145,7 @@ One record per line:
 
 - The CRC-32 (IEEE, lowercase hex) covers every byte before ` *`. Records are at most 512 bytes; an oversized body is replaced by `truncated=1`. CR/LF in values become `_`.
 - Each record goes out in one `write()` on an `O_APPEND` fd. A failed write is truncated back out of the file.
+- **Batched sync** (M2: "fsync batched"): hub calls `fdatasync` on the log every **10 s** if anything was written (team decision), and **at once** after `HUB_MODE`, `DISK_WARN`, `THERMAL_WARN` and supervisor restart/watchdog records. So a power cut loses at most about 10 s of other records, and the torn-line repair handles a half-written last line. A rotated file is synced before it is closed; failures are counted (`sync_failures` in hub's `HEALTH`).
 - On open, an unterminated tail is dropped, then the final complete line is dropped if its CRC fails. A `LOG_TORN_REPAIRED bytes=N` record follows.
 - Events: `CAM_START`, `CAM_OPEN`, `CAM_FORMAT_MISMATCH`, `CAM_SUMMARY` (capture stats plus `mk_frames`, `mk_found`, `mk_none`, `mk_skip`, `cva_deg`, `cva_conf`), `CAM_STALL`, `CAM_ABSENT`, `CAM_RECONNECTED`, `CAM_FATAL`, `CAM_STOP`, `HEALTH` (hourly: uptime, RSS, totals), `LOG_TORN_REPAIRED`, `LOG_ROTATED`.
 

@@ -38,6 +38,7 @@
 #define HUB_DEFAULT_LOG  "posture.log"
 #define HUB_SUMMARY_S    60   /* design: 1/min summary */
 #define HUB_HEALTH_S     3600 /* design: hourly heartbeat */
+#define HUB_SYNC_S       10   /* batched fdatasync period (team decision) */
 #define HUB_MAX_EVENTS   8
 #define HUB_RECV_BATCH   64   /* messages per wakeup per client, so one can't starve the rest */
 #define HUB_NLINKS       3    /* imu, cam, supervisor; indexed by enum msg_source */
@@ -76,6 +77,7 @@ struct hub {
 
     /* Periodic checks (Step 5): disk, temperature, hourly HEALTH. */
     int64_t health_s;
+    int64_t next_sync_ns;      /* next batched fdatasync of the log */
     double disk_warn_pct, thermal_warn_c;
     char log_dir[APPLOG_PATH_MAX];
     int summaries_suspended;   /* low disk: optional summaries not written */
@@ -232,6 +234,7 @@ static void handle_msg(struct hub *h, struct hub_link *l, const void *buf, size_
         break;
     case MSG_EVENT: {
         struct msg_event e;
+        int urgent = 0;
 
         memcpy(&e, buf, sizeof e);
         h->events_1h++;
@@ -241,9 +244,11 @@ static void handle_msg(struct hub *h, struct hub_link *l, const void *buf, size_
             break;
         case HUB_EV_RESTART:
             h->restarts_1h++;
+            urgent = 1;
             break;
         case HUB_EV_WATCHDOG:
             h->watchdog_1h++;
+            urgent = 1;
             break;
         case HUB_EV_OTHER:
             break;
@@ -253,6 +258,8 @@ static void handle_msg(struct hub *h, struct hub_link *l, const void *buf, size_
             break;
         }
         applog_write_as(&h->log, l->proc, e.name, "%s", e.body);
+        if (urgent)
+            (void)applog_sync(&h->log); /* restarts reach the disk at once */
         break;
     }
     default:
@@ -327,6 +334,7 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
                          "dir=%s free_pct=%.1f free_mb=%llu warn_pct=%.1f deleted=%s "
                          "summaries=suspended", h->log_dir, free_pct,
                          (unsigned long long)free_mb, h->disk_warn_pct, deleted);
+            (void)applog_sync(&h->log);
             break;
         }
         case HUB_DISK_RESUME:
@@ -349,9 +357,11 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
         snprintf(thr, sizeof thr, "0x%lx", throttled);
     else
         snprintf(thr, sizeof thr, "unknown");
-    if (have_temp && hub_thermal_warn(temp_c, h->thermal_warn_c))
+    if (have_temp && hub_thermal_warn(temp_c, h->thermal_warn_c)) {
         applog_write(&h->log, "THERMAL_WARN", "temp_c=%s warn_c=%.1f throttled=%s", temp,
                      h->thermal_warn_c, thr);
+        (void)applog_sync(&h->log);
+    }
 
     if (!with_health)
         return;
@@ -359,7 +369,7 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
                  "uptime_s=%lld rss_kb=%ld mode=%s mode_changes=%llu imu=%s cam=%s sup=%s "
                  "disk_free_pct=%.1f temp_c=%s throttled=%s summaries=%s events_1h=%llu "
                  "absent_1h=%llu restarts_1h=%llu watchdog_1h=%llu suppressed_1h=%llu "
-                 "rejects=%llu gaps=%llu log_failures=%lu",
+                 "rejects=%llu gaps=%llu log_failures=%lu sync_failures=%lu",
                  (long long)((now - start) / NS_PER_S), proc_rss_kb(), hub_mode_name(h->mode),
                  (unsigned long long)h->mode_changes, hub_source_why(&imu->st, now),
                  hub_source_why(&cam->st, now), sup->fd >= 0 ? "connected" : "disconnected",
@@ -369,7 +379,7 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
                  (unsigned long long)h->suppressed_1h,
                  (unsigned long long)(imu->st.rejects + cam->st.rejects + sup->st.rejects),
                  (unsigned long long)(imu->st.seq_gaps + cam->st.seq_gaps + sup->st.seq_gaps),
-                 h->log.write_failures);
+                 h->log.write_failures, h->log.sync_failures);
     h->events_1h = h->absent_1h = h->restarts_1h = h->watchdog_1h = h->suppressed_1h = 0;
 }
 
@@ -390,6 +400,7 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
                      hub_source_why(&imu->st, now), hub_source_why(&cam->st, now));
         h->mode = m;
         h->mode_changes++;
+        (void)applog_sync(&h->log); /* mode changes reach the disk at once */
     }
     if (now >= *next_summary && h->summaries_suspended) {
         h->suppressed_1h++;
@@ -411,6 +422,12 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
     if (now >= *next_health) {
         run_checks(h, now, start, 1);
         *next_health = next_period(*next_health, now, h->health_s);
+    }
+    /* M2: "fsync batched". Everything else reaches the disk within
+     * HUB_SYNC_S; important records are synced as they are written. */
+    if (now >= h->next_sync_ns) {
+        (void)applog_sync(&h->log);
+        h->next_sync_ns = now + HUB_SYNC_S * NS_PER_S;
     }
 }
 

@@ -181,6 +181,9 @@ static int rotate(struct applog *lg)
             return -1;
         lg->size = 0;
     } else {
+        /* The rotated file keeps its last records only if they are on disk
+         * before it is closed. */
+        (void)applog_sync(lg);
         close(lg->fd);
         lg->fd = -1;
         if (reopen(lg) < 0)
@@ -297,6 +300,22 @@ int applog_vwrite_as(struct applog *lg, const char *proc, const char *event,
         return -1;
     }
     lg->size += len;
+    lg->dirty = 1;
+    return 0;
+}
+
+int applog_sync(struct applog *lg)
+{
+    if (lg->fd < 0 || !lg->dirty)
+        return 0;
+    if (fdatasync(lg->fd) < 0) {
+        lg->sync_failures++;
+        if (lg->sync_failures == 1 || lg->sync_failures % 100 == 0)
+            fprintf(stderr, "applog: %s fdatasync failed: %s (%lu failures)\n", lg->path,
+                    strerror(errno), lg->sync_failures);
+        return -1;
+    }
+    lg->dirty = 0;
     return 0;
 }
 
