@@ -37,6 +37,8 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 OUT="$REPO/bench/overnight-$STAMP"
 SUMMARY="$OUT/overnight-summary.md"
 mkdir -p "$OUT"
+# The kill trials run as RUN_USER and write here, so the folder must be theirs.
+chown "$RUN_USER": "$OUT" || exit 1
 START_ISO=$(date --iso-8601=seconds)
 mono() { python3 -c 'import time; print(f"{time.monotonic():.3f}")'; }
 START_MONO=$(mono)
@@ -157,6 +159,7 @@ report() {
         done
         echo
         section "Kill trials (mechanism E)" "$OUT/kills.txt" "^#|per process|detect [0-9]"
+        section "Kill-trial runner output" "$OUT/kills-run.txt"
         section "Jitter benchmark (mechanism C)" "$OUT/jitter.txt" "^ +run |^ +[a-z_]+ +[0-9.]+ +[0-9.]+|targets:|^== "
         section "Resources" "$OUT/resources.txt"
         section "Environment" "$OUT/environment.txt"
