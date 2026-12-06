@@ -26,8 +26,13 @@ static void take_label(const char *line, char *label)
         p = strchr(p, ' ');
         p = p ? p + 1 : "";
     }
-    snprintf(label, IMU_REPLAY_LABEL_MAX, "%s", p);
-    n = strlen(label);
+    /* Long labels are cut to fit (explicit copy: GCC flags the intended
+     * truncation of snprintf under -Werror=format-truncation). */
+    n = strlen(p);
+    if (n > IMU_REPLAY_LABEL_MAX - 1)
+        n = IMU_REPLAY_LABEL_MAX - 1;
+    memcpy(label, p, n);
+    label[n] = '\0';
     while (n > 0 && (label[n - 1] == '\n' || label[n - 1] == '\r'))
         label[--n] = '\0';
     for (size_t i = 0; i < n; i++)
