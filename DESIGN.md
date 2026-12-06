@@ -280,6 +280,18 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - A process passes when both targets are met in at least 90 % of its trials (9 of 10). A record not found within 60 s is reported as missing and counts as a miss; nothing is estimated.
 - Only `kill -9` (the design's fault). Hangs (`kill -STOP`) are not part of these trials.
 
+### Unattended evaluation run (`make overnight`)
+- Runs `tools/overnight.sh` as root under `systemd-run` (unit `posture-overnight`), so it keeps going after logout. Follow it with `journalctl -u posture-overnight -f`; `sudo systemctl stop posture-overnight` ends it early.
+- Phases, each with its own time limit; a failed phase is recorded and the next still runs (only a failed build stops the rest):
+  1. **setup:** build and `make test` as the normal user (never as root), `make install`, restart the service, and record the commit, kernel, temperature, disk, memory and camera devices.
+  2. **kill trials** (service running): `KILL_TRIALS` per process, about 40 minutes for 10.
+  3. **jitter benchmark** (service stopped): four configurations of `BENCH_SECS`, about 2 hours.
+  4. **resources** (freshly restarted service): `tools/resmon.py` samples CPU % and RSS of each process and the SoC temperature every minute for `RES_MIN` minutes (default 180).
+  5. **report:** `bench/overnight-<date>/overnight-summary.md` with each phase's status and results, plus the raw outputs, the `posture.log` lines from the run and the service journal.
+- The service is always started again at the end, also after an early stop.
+- **Resource analysis (team decision):** per process, mean RSS over the 10 minutes after a 10-minute warm-up vs the mean over the last 10 minutes; target under 5 % growth when that span is at least 2 hours. Restarts (pid changes) are counted, and growth then uses the latest pid only. Temperature target: peak under 80 °C. CPU % is mean and max (100 % = one core).
+- Nothing physical is tested: unplugging, posture sessions and camera runs need people. While the camera is unplugged the report says so (camera devices are listed at the start).
+
 ## Step 3: SCHED_FIFO sampler and the jitter benchmark (mechanism C)
 
 ### Threads in imu_proc

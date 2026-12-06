@@ -10,6 +10,7 @@
 #   make boundarycheck   grep src/ for network, model and image-writing APIs
 #   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
 #   make killtrials      mechanism E kill trials on the Pi (service running; KILL_TRIALS=1 for a quick check)
+#   make overnight       unattended kill trials + jitter benchmark + resources (Pi, ~6 h)
 #   make deploy PI=pi@<host>
 #   sudo make install    copy built binaries to $(LIBDIR) and install the systemd unit (Pi)
 #   sudo make uninstall  stop/disable the service, remove unit and binaries (keeps logs)
@@ -50,7 +51,7 @@ BINS         := supervisor hub imu_proc cam_proc
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
 .PHONY: all test asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
-        install uninstall killtrials
+        install uninstall killtrials overnight
 
 all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc
 
@@ -117,6 +118,7 @@ test: $(TESTS)
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 	@echo "== tools/jitter_stats.py --self-test"; python3 tools/jitter_stats.py --self-test
 	@echo "== tools/kill_analyze.py --self-test"; python3 tools/kill_analyze.py --self-test
+	@echo "== tools/resmon.py --self-test"; python3 tools/resmon.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
@@ -198,6 +200,20 @@ killtrials:
 	@out=bench/kills-$$(date +%Y%m%d-%H%M%S); \
 	python3 tools/kill_trials.py --trials $(KILL_TRIALS) --out $$out.csv && \
 	python3 tools/kill_analyze.py $$out.csv $(POSTURE_LOG) | tee $$out.txt
+
+# Unattended evaluation run (Pi, about 6 hours): setup, kill trials, jitter
+# benchmark, resource monitoring, then bench/overnight-<date>/overnight-summary.md.
+# Runs as root under systemd-run, so it survives logout. Follow it with
+# journalctl -u posture-overnight -f; stop it with
+# sudo systemctl stop posture-overnight (the service is started again).
+RES_MIN ?= 180
+overnight:
+	sudo systemd-run --unit=posture-overnight --collect \
+		--setenv=REPO=$(CURDIR) --setenv=RUN_USER=$$(id -un) \
+		--setenv=KILL_TRIALS=$(KILL_TRIALS) --setenv=BENCH_SECS=$(BENCH_SECS) \
+		--setenv=RES_MIN=$(RES_MIN) /bin/bash $(CURDIR)/tools/overnight.sh
+	@echo "overnight: started as unit posture-overnight; follow with: journalctl -u posture-overnight -f"
+	@echo "overnight: results will be in $(CURDIR)/bench/overnight-<date>/overnight-summary.md"
 
 soakcheck:
 	@echo "$@: not implemented in M3"; exit 1
