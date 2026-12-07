@@ -489,15 +489,17 @@ about 16.5°.
 
 | imu_only on / off | Detection | False positive |
 |---|---|---|
+| 5 / 2 | 99.3 % | 0.0 % |
 | 6 / 3 | 98.7 % | 0.0 % |
 | 7 / 4 | 93.4 % | 0.0 % |
 | 8 / 5 | 82.0 % | 0.0 % |
 | 9 / 6 | 75.7 % | 0.0 % |
 | 10 / 7 | 75.4 % | 0.0 % |
 
-- on = 5 did not run: each `--set` was checked on its own, so `on=5` was rejected while the file still had off = 6.
-  Fixed afterwards (`posture_params_apply_all`, the overrides are checked together); not yet rerun.
-- C1 has no false positives at any threshold, so it cannot show where they start. **Candidate: 7 / 4**, about
+- on = 5 first failed: each `--set` was checked on its own, so `on=5` was rejected while the file still had
+  off = 6. Fixed in 793bf8d (`posture_params_apply_all`, the overrides are checked together) and rerun.
+- C1 has no false positives at any threshold, even 5 / 2 (the 5-s dwell outlasts the brief upright peaks), so it
+  cannot show where they start. **Candidate: 7 / 4**, about
   0.4° above the highest upright moment. Chosen on C1, so these rates are optimistic; the reported accuracy must
   come from a session not used for tuning (C2, ideally another subject or a fresh mount).
 
