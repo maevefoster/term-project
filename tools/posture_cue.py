@@ -655,8 +655,9 @@ def self_test():
             assert f.read().endswith("1,imu,OK,1,2.0,0.1,\n")
 
         # The camera line: one count per hub tick (mono_s), not per redraw.
+        missing = CamLine(status_path=os.path.join(d, "no_status"))
+        assert "status file missing" in missing.lines(color=False)[1]
         cl = CamLine(status_path=stp, window_s=3)
-        assert "status file missing" in cl.lines(color=False)[1]
         tick = ("hub_pid=1\nmono_s=%d\nimu=ok\ncam=%s\ncam_counts=%d\ncva_deg=%s\n"
                 "cva_dev=%s\ntrace=none\nnote=\n")
         for mono, cam, counts in ((1, "ok", 1), (2, "NO_MARKERS", 1), (3, "ok", 1), (4, "ok", 1)):
