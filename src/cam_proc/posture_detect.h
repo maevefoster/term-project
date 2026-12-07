@@ -52,6 +52,15 @@ typedef struct {
     posture_status_t status;
     blob_t ear, c7;          /* ear = upper tag, c7 = the neck (lower) tag */
     float cva_deg;           /* valid only if status == POSTURE_OK */
+    /* PROPOSED, not computed yet (stays 0): signed angle in degrees of the
+     * line from the neck tag to the ear tag, measured from vertical:
+     * atan2(dx, dy) with dx = ear.x - neck.x and dy = neck.y - ear.y. Positive
+     * when the ear tag is to the right of the neck tag in the picture. Unlike
+     * cva_deg it keeps changing in one direction as the ear tag passes over the
+     * neck tag. Valid only if status == POSTURE_OK. Specified by
+     * tests/test_signed_lean.c; if the team picks a different measure, change
+     * the tests deliberately. */
+    float lean_deg;
     float confidence;        /* 0..1, overall */
     int   n_clusters;        /* every purple cluster seen, strays included */
     int   n_good;            /* clusters that passed the sticker checks */
