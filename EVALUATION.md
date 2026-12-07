@@ -674,3 +674,35 @@ did not carry over to Maeve holds for the all-activity scoring; without drink th
 scripted session each, no held-out data (the margin was chosen from natural3), camera only so this is not the fused
 result (target: fused false positives < 5 %, detection >= 85 %, better than either sensor alone), and drinking, the
 hardest activity, is not covered. Not run: the margin sweep for Maeve without drink.
+
+## Soak rehearsal: make soakcheck (2026-12-06, live, 20 minutes; not soak evidence)
+
+**Live run on the Pi, not replay; a rehearsal only.** `make soakcheck` at commit 13f5511, started 21:26:14 MST,
+CLOCK_MONOTONIC 102398.814 to 103605.715 (0.34 h). Raw results in `bench/check-20261206-212614/` (copied to
+`C:\Users\maeve\bench\`). An earlier attempt (`check-20261206-211205`) ended without a report when the ssh session
+dropped; `tools/soak.sh` now also handles the hang-up signal, so a dropped session still writes the report.
+
+- **Result: every check met.** Setup ok (service enabled at boot), live sensors ok (`imu=ok cam=no_cva`).
+- **Injected faults, one round at minute 2:**
+
+| Target | Detect (s) | Recover (s) | Restarted after (s) |
+|---|---|---|---|
+| cam_proc | 0.343 | 1.749 | 1.089 |
+| imu_proc | 0.003 | 1.168 | 1.039 |
+| hub | 0.001 | 2.092 | 1.089 |
+
+- No unhandled deaths, no other deaths, no supervisor restart (systemd `NRestarts` unchanged).
+- Resources: CPU mean imu_proc 0.55 %, cam_proc 4.97 %, hub 0.12 %, supervisor 0.05 %; temperature max 54.0 °C.
+  RSS growth not measurable in 20 minutes.
+- Not covered (a rehearsal leaves them out): unplugs, hourly `HEALTH` records (none in 20 minutes), RSS growth.
+
+**Observations for the real soak:**
+- **Mode flapping:** 166 `HUB_MODE` changes in 20 minutes (118 less than 5 s apart), alternating `OK` (cam=ok)
+  and `DEGRADED(imu-only)` (cam=NO_MARKERS). The camera reported markers in about 6-10 % of frames
+  (`CAM_SUMMARY mk_found=6..10 of 100`, CVA 63-88°) with, as far as the IMU shows, nobody wearing the sensor
+  (pitch about 72° against a 24° baseline). Each mode change is synced to disk at once. The M2 rule "no markers
+  for 10 s while seated" is not implemented yet: hub switches on every camera status change. To fix before the soak
+  (hub/fusion and camera owners).
+- The camera was not used by fusion at all: the restored calibration has no CVA baseline (`cva_base_deg=none`),
+  so fusion ran imu-only throughout. With a CVA baseline and the CVA thresholds unset, the both-sensor rule would
+  give UNKNOWN instead.

@@ -209,7 +209,7 @@ report() {
 }
 
 trap 'report; exit $RC' EXIT
-trap 'log "stopped early"; exit 143' TERM INT
+trap 'log "stopped early"; exit 143' TERM INT HUP   # HUP: the ssh session dropped (soakcheck)
 
 log "mode $MODE, ${SOAK_MIN} min, faults at minute(s) $FAULT_MIN; results in $OUT"
 setup || { log "setup: $SETUP_STATUS"; exit 1; }

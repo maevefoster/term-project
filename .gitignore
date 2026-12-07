@@ -8,3 +8,4 @@ memcheck.log
 memcheck.log.1
 bench/
 rec/
+__pycache__/
