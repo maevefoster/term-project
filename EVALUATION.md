@@ -842,3 +842,27 @@ must be checked on F1 too (F1's upright holds drifted 5-16 deg in pitch).
 **Decision after F2 (team, 2026-12-07):** keep pitch 7/4 and CVA 12/8 with OR; no lower-threshold sweep. The
 85 % detection target stays **missed** on both fused sessions (F1 70.2 %, F2 80.8 %, REPLAY), with false
 positives met (0.8 % and 0.0 %). The known misses are mild slouches below both thresholds and the 5 s dwell.
+
+## Short unplug rehearsal before the soak (2026-12-07, live, `soak.sh` MODE=check, not soak evidence)
+
+Run `check-20261206-235844` (local time; 07:00 UTC on 2026-12-07), planned 10 min, **stopped by us after
+4.5 min**, so the fault round was cut short: only the hub kill ran (detect 0.001 s, recover 2.04 s), not
+imu_proc or cam_proc. No supervisor restarts, no unhandled deaths, temperature max 57.5 C. Unplugs were short
+(IMU 47 s, camera 15 s), not the 10 minutes the soak needs. AWAY settings stay unset for the soak (team
+decision, 2026-12-07): stepping away shows DEGRADED, not AWAY.
+
+| Sensor | Report: to DEGRADED | Report: recover | From the log |
+|---|---|---|---|
+| IMU | 8.13 s from the mark: **MISSED** (target 5 s) | 0.79 s (no replug mark matched) | `IMU_ABSENT` 111659.816, hub DEGRADED(cam-only) 0.96 s later; no imu_proc restart |
+| Camera | 0.24 s (no unplug mark matched) | 8.02 s | `CAM_ABSENT` 111735.543, hub DEGRADED(imu-only) 0.24 s later; `CAM_RECONNECTED` after 15.3 s down; no cam_proc restart |
+
+**Reading:**
+- *IMU miss:* the "imu unplug" mark (111652.651) came 7.2 s before `IMU_ABSENT`, but imu_proc's
+  `IMU_SUMMARY` at 111659.293 still shows 1000 samples and 0 I2C errors for the 10 s before it, so the sensor
+  was still being read for about 6.6 s after the mark: the mark was most likely typed before the cable came out.
+  From the first failed read, DEGRADED took 0.96 s. The check stays recorded as missed for this run; it is not
+  evidence either way about the 5 s target.
+- *Camera marks:* the "cam unplug" mark came 1.2 s after `CAM_ABSENT` and the "cam replug" mark 3.1 s after
+  `CAM_RECONNECTED`, so neither matched (the report only looks for a mark before the event). The camera
+  recovery time overlaps the hub kill at 111756.842, so it isn't a clean replug measurement.
+- *For the soak:* type the mark command first and press Enter at the moment the cable comes out or goes in.
