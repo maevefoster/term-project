@@ -49,11 +49,20 @@ message trace (src/hub/hub_trace.h), runs the cues (stopping if the trace
 ends early, e.g. hub restarted), sends SIGUSR2 again, copies the trace to
 FILE and labels it into FILE_labeled.csv, ready for
 `build/fusion_replay --trace --sensors imu|cam|both`. No sudo needed: hub
-runs as the same user.
+runs as the same user. Under the cues a camera line (from hub's status
+file, numbers only) shows the camera status, whether the camera gate counts
+it, the CVA and its deviation, and the valid seconds of the last 30.
+
+--camcheck (with --trace, on the Pi desktop): before the session, opens
+Tiffany's marker viewer (build/cam_debug, `make camdebug`) to line up the
+tags. The camera has one user, so the service is stopped while the viewer
+is open and started again when it closes (q or Esc); the session starts once
+a new hub reports both sensors. Needs sudo for the stop and start.
 
 Usage:
   python3 tools/posture_cue.py --record ~/bench/c3.csv [--record-label C3-subjectB]
   python3 tools/posture_cue.py --trace ~/bench/f1.csv            fused session (both sensors)
+  python3 tools/posture_cue.py --trace ~/bench/f1.csv --camcheck  ... with the marker viewer first
   python3 tools/posture_cue.py --sidecar ~/bench/c2_sync.txt     cues only (recording run by hand)
   python3 tools/posture_cue.py ... --cam-labels ~/c3.txt          also label the camera file
   python3 tools/posture_cue.py --plan-only [--seed N]             print the plan and its length
@@ -62,6 +71,7 @@ Options: --hold S (30), --calib S (15), --rounds N (3), --seed N (random,
 printed so a session can be repeated), --no-bell. Standard library only.
 """
 import argparse
+import collections
 import datetime
 import os
 import random
@@ -344,6 +354,102 @@ class HubTrace:
         return None
 
 
+CAM_PRESENT = ("ok", "NO_MARKERS", "no_cva")   # hub's cam= values with cam_proc delivering
+
+
+def wait_hub_ready(status_path, old_pid, wait_s):
+    """After a service restart: None once a NEW hub (pid differs from old_pid
+    and is alive) reports the IMU ok and the camera present, else why not.
+    The pid check matters because a stopped hub can leave its last status
+    file behind, which would still say imu=ok."""
+    deadline = time.monotonic() + wait_s
+    st = {}
+    while time.monotonic() < deadline:
+        st = read_status(status_path) or {}
+        try:
+            pid = int(st.get("hub_pid", "0"))
+            alive = pid > 0 and pid != old_pid and (os.kill(pid, 0) is None)
+        except (ValueError, ProcessLookupError, PermissionError):
+            alive = False
+        if alive and st.get("imu") == "ok" and st.get("cam") in CAM_PRESENT:
+            return None
+        time.sleep(0.5)
+    return (f"hub not ready {wait_s:.0f} s after the restart "
+            f"(imu={st.get('imu', '?')}, cam={st.get('cam', '?')}); see journalctl -u {SERVICE}")
+
+
+def camcheck(viewer=None, status_path=STATUS_FILE, wait_s=45.0):
+    """--camcheck: Tiffany's marker viewer (build/cam_debug, `make camdebug`)
+    before a fused session, to line up the tags. The camera has one user, so
+    cam_proc can't run alongside the viewer: the service is stopped while the
+    viewer is open and always started again when it closes (q or Esc).
+    Frames stay inside the viewer (its own privacy rules: screen only).
+    Returns None once hub is back with both sensors, else why not."""
+    viewer = viewer or os.path.join(REPO, "build", "cam_debug")
+    if not os.access(viewer, os.X_OK):
+        return f"{viewer} is missing: run make camdebug first"
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return ("no desktop display for the viewer: run this in a terminal on the Pi desktop, "
+                "or leave out --camcheck")
+    old = read_status(status_path) or {}
+    try:
+        old_pid = int(old.get("hub_pid", "0"))
+    except ValueError:
+        old_pid = 0
+    print(f"--camcheck stops {SERVICE} while the viewer is open (sudo password, once):")
+    if subprocess.run(["sudo", "-v"]).returncode != 0:
+        return "sudo failed"
+    if sudo(["systemctl", "stop", SERVICE]).returncode != 0:
+        return f"could not stop {SERVICE}"
+    try:
+        print("viewer: sit as for the session. Both tags should get white boxes and a white line")
+        print("(yellow = tag-like cluster, red = rejected purple). Press q or Esc in the window when done.")
+        code = subprocess.run([viewer]).returncode
+        if code != 0:
+            print(f"(the viewer exited with code {code}; see its message above)")
+    except KeyboardInterrupt:
+        pass
+    finally:
+        print(f"starting {SERVICE} again ...")
+        started = sudo(["systemctl", "start", SERVICE]).returncode == 0
+    if not started:
+        return f"could not start {SERVICE}: run sudo systemctl start {SERVICE}"
+    print("waiting for hub to report both sensors ...")
+    return wait_hub_ready(status_path, old_pid, wait_s)
+
+
+class CamLine:
+    """--trace: the live camera line under the cues, so the sitter sees at
+    once if the tags stop being read. Read from hub's status file (numbers
+    only, never pixels): cam_proc's status, whether the camera gate counts it,
+    the CVA and its deviation, and how many of the last window_s ticks had a
+    valid CVA (cam=ok). hub rewrites the file once per tick; a tick is counted
+    only when mono_s changes, so redrawing 4 times a second counts it once."""
+
+    def __init__(self, status_path=STATUS_FILE, window_s=30):
+        self.status_path = status_path
+        self.seen = collections.deque(maxlen=window_s)   # one bool per hub tick
+        self.last_mono = None
+
+    def lines(self, color=True):
+        st = read_status(self.status_path)
+        if st is None:
+            return ["", "   camera: (hub status file missing)"]
+        if st.get("mono_s") != self.last_mono:
+            self.last_mono = st.get("mono_s")
+            self.seen.append(st.get("cam") == "ok")
+        cam = st.get("cam", "?")
+        counts = st.get("cam_counts") == "1"
+        text = (f"   camera: {cam:<12} counting={'yes' if counts else 'NO '}  "
+                f"cva={st.get('cva_deg', 'none')}  dev={st.get('cva_dev', 'none')}  "
+                f"valid {sum(self.seen)}/{len(self.seen)} s")
+        out = ["", text]
+        if not counts:
+            warn = "   camera not counting: check both tags are in view (expected while away)"
+            out.append(COLORS["SLOUCH"] + warn + RESET if color else warn)
+        return out
+
+
 def add_labels(paths):
     """Runs tools/sync_labels.py: recording + sidecar -> labeled recording."""
     return subprocess.run([sys.executable, os.path.join(HERE, "sync_labels.py"),
@@ -374,9 +480,10 @@ def screen(plan, i, left, paused, color=True):
     return lines
 
 
-def run(plan, labeler, bell, check=None, done_text="Stop the recording now."):
+def run(plan, labeler, bell, check=None, done_text="Stop the recording now.", extra=None):
     """Shows the cues. check() returns an error text when the session must stop
-    (the recorder died), else None. Returns 0 when all cues ran, 1 if stopped."""
+    (the recorder died), else None. extra() returns more lines to show under
+    the cue (the --trace camera line). Returns 0 when all cues ran, 1 if stopped."""
     import termios
     import tty
 
@@ -394,7 +501,8 @@ def run(plan, labeler, bell, check=None, done_text="Stop the recording now."):
             while True:
                 ref = paused_at if paused_at is not None else time.monotonic()
                 left = max(0.0, end - ref)          # frozen while paused
-                sys.stdout.write("\033[H\033[J" + "\n".join(screen(plan, i, left, paused_at is not None)) + "\n")
+                lines = screen(plan, i, left, paused_at is not None) + (extra() if extra else [])
+                sys.stdout.write("\033[H\033[J" + "\n".join(lines) + "\n")
                 sys.stdout.flush()
                 if paused_at is None and left <= 0:
                     break
@@ -545,6 +653,36 @@ def self_test():
         assert ht.stop() is None                             # trace already off: just copy
         with open(os.path.join(d, "f1.csv")) as f:
             assert f.read().endswith("1,imu,OK,1,2.0,0.1,\n")
+
+        # The camera line: one count per hub tick (mono_s), not per redraw.
+        cl = CamLine(status_path=stp, window_s=3)
+        assert "status file missing" in cl.lines(color=False)[1]
+        tick = ("hub_pid=1\nmono_s=%d\nimu=ok\ncam=%s\ncam_counts=%d\ncva_deg=%s\n"
+                "cva_dev=%s\ntrace=none\nnote=\n")
+        for mono, cam, counts in ((1, "ok", 1), (2, "NO_MARKERS", 1), (3, "ok", 1), (4, "ok", 1)):
+            with open(stp, "w") as f:
+                f.write(tick % (mono, cam, counts, "84.10", "1.20"))
+            out = cl.lines(color=False)
+            out = cl.lines(color=False)                      # redraw, same tick
+        assert "valid 2/3 s" in out[1] and "counting=yes" in out[1], out
+        assert "cva=84.10" in out[1] and "dev=1.20" in out[1] and len(out) == 2, out
+        with open(stp, "w") as f:
+            f.write(tick % (5, "NO_MARKERS", 0, "none", "none"))
+        out = cl.lines(color=False)
+        assert "counting=NO" in out[1] and "valid 2/3 s" in out[1], out
+        assert len(out) == 3 and "not counting" in out[2], out
+
+        # --camcheck: refuses without the viewer (before any sudo or stop).
+        assert "make camdebug" in camcheck(viewer=os.path.join(d, "no_viewer"), status_path=stp)
+        # Ready only for a new, live hub with both sensors.
+        me = os.getpid()
+        with open(stp, "w") as f:
+            f.write(tick.replace("hub_pid=1", "hub_pid=%d" % me) % (6, "ok", 1, "84", "0"))
+        assert wait_hub_ready(stp, me, 0.3) is not None      # same pid: the old hub's file
+        assert wait_hub_ready(stp, 1, 0.3) is None           # new pid, alive, both sensors
+        with open(stp, "w") as f:
+            f.write(tick.replace("hub_pid=1", "hub_pid=%d" % me) % (7, "ABSENT", 0, "none", "none"))
+        assert "cam=ABSENT" in wait_hub_ready(stp, 1, 0.3)
     print("posture_cue: self-test passed")
     return 0
 
@@ -555,6 +693,9 @@ def main(argv):
     ap.add_argument("--record-label", help="label stored in the recording's header")
     ap.add_argument("--trace", help="fused session: the running service traces both sensors "
                                     "into this file (labels added)")
+    ap.add_argument("--camcheck", action="store_true",
+                    help="with --trace: open the marker viewer (build/cam_debug) first to line up "
+                         "the tags; the service is stopped while it is open")
     ap.add_argument("--sidecar", help="cues only: label file for tools/sync_labels.py (appended)")
     ap.add_argument("--cam-labels", help="also append 'UTC LABEL name' lines here (camera file)")
     ap.add_argument("--hold", type=int, default=30)
@@ -577,6 +718,8 @@ def main(argv):
     if sum(bool(x) for x in (a.record, a.trace, a.sidecar)) != 1:
         ap.error("give one of --record FILE (IMU only), --trace FILE (both sensors) "
                  "or --sidecar FILE (cues only)")
+    if a.camcheck and not a.trace:
+        ap.error("--camcheck goes with --trace")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         ap.error("needs a terminal for the display and keys")
     if a.record:
@@ -658,6 +801,11 @@ def trace_session(a, plan, seed):
         print(f"posture_cue: {paths['record']} exists; pick a new name (nothing was changed)",
               file=sys.stderr)
         return 2
+    if a.camcheck:
+        problem = camcheck()
+        if problem:
+            print("posture_cue: " + problem, file=sys.stderr)
+            return 1
     print_plan(plan, seed)
     print(f"\ntrace copied to {paths['record']}, labels {paths['sidecar']}, "
           f"labeled copy {paths['labeled']}")
@@ -679,7 +827,7 @@ def trace_session(a, plan, seed):
             return 1
         labeler = Labeler(paths["sidecar"], a.cam_labels, fresh=True)
         rc = run(plan, labeler, not a.no_bell, check=tr.check,
-                 done_text="Stopping the trace ...")
+                 done_text="Stopping the trace ...", extra=CamLine().lines)
     except KeyboardInterrupt:
         rc = 1
     finally:

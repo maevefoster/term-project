@@ -183,3 +183,7 @@ until those runs passed.
   --sensors`, unit tests for each, and the DESIGN.md / posture.conf entries.
 - **Checked/changed:** written on a PC without a compiler; not yet built or tested on the Pi when this entry was
   written. The cam-only comment in posture.conf was corrected to say the 12 deg margin did not carry over to mae1.
+- **Asked (same day):** show Tiffany's camera viewer while F1 runs. Claude pointed out that `cam_debug` and
+  `cam_proc` can't share the camera; we chose "viewer before, numbers during". Claude added `posture_cue.py
+  --camcheck` (stops the service, opens `build/cam_debug`, restarts the service and waits for a new hub) and a live
+  camera line under the cues, with self-tests. Not yet run on the Pi.
