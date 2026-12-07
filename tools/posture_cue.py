@@ -29,10 +29,24 @@ out (team decisions, 2026-12-06/07).
 Keys (on a terminal): space pause/resume (writes "IGNORE paused", then the
 current label again), q quit (writes "IGNORE stopped").
 
+One-command session (--record, the normal way): the tool does every step in
+order, so the cues can't start before the recording does:
+  1. asks for the sudo password once (before anything starts);
+  2. stops posture-supervisor if it is running (imu_proc needs the sensor
+     to itself) and starts it again at the end, whatever happens;
+  3. starts `sudo build/imu_proc --record FILE` (its output goes to
+     FILE_imu.log, not the screen) and waits until samples are in the file;
+  4. runs the cues; if imu_proc stops early, the session stops and says so;
+  5. stops imu_proc (SIGINT, as Ctrl+C would) and runs tools/sync_labels.py:
+     FILE_labeled.csv is the recording with the labels, ready for
+     build/filter_replay. The labels themselves are in FILE_sync.txt.
+It refuses to overwrite an existing recording.
+
 Usage:
-  python3 tools/posture_cue.py --sidecar ~/bench/c2_sync.txt
-  python3 tools/posture_cue.py --sidecar ~/bench/c2_sync.txt --cam-labels ~/c2.txt
-  python3 tools/posture_cue.py --plan-only [--seed N]     print the plan and its length
+  python3 tools/posture_cue.py --record ~/bench/c3.csv [--record-label C3-subjectB]
+  python3 tools/posture_cue.py --sidecar ~/bench/c2_sync.txt     cues only (recording run by hand)
+  python3 tools/posture_cue.py ... --cam-labels ~/c3.txt          also label the camera file
+  python3 tools/posture_cue.py --plan-only [--seed N]             print the plan and its length
   python3 tools/posture_cue.py --self-test
 Options: --hold S (30), --calib S (15), --rounds N (3), --seed N (random,
 printed so a session can be repeated), --no-bell. Standard library only.
@@ -41,9 +55,19 @@ import argparse
 import datetime
 import os
 import random
+import re
 import select
+import signal
+import subprocess
 import sys
 import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+IMU_PROC = os.path.join(REPO, "build", "imu_proc")
+SERVICE = "posture-supervisor"
+START_TIMEOUT_S = 15.0      # imu_proc must deliver samples within this
+DATA_ROW = re.compile(r"^\d+,")
 
 # (label, what the subject is told). The first word of the label is the truth
 # class; change the wording here, not the labels, unless the team changes how
@@ -108,8 +132,10 @@ class Labeler:
     """Appends each label to the sidecar (and camera label file), flushed at
     once so a crash or Ctrl+C loses nothing already shown."""
 
-    def __init__(self, sidecar, cam):
-        self.side = open(sidecar, "a")
+    def __init__(self, sidecar, cam, fresh=False):
+        # fresh: a new session's own sidecar starts empty, so labels from an
+        # earlier run with the same name can't end up in this recording.
+        self.side = open(sidecar, "w" if fresh else "a")
         self.cam = open(cam, "a") if cam else None
         self.count = 0
 
@@ -126,6 +152,108 @@ class Labeler:
         self.side.close()
         if self.cam:
             self.cam.close()
+
+
+def session_paths(record):
+    """The files a --record session writes, next to the recording."""
+    base = record[:-4] if record.endswith(".csv") else record
+    return {"record": record, "sidecar": base + "_sync.txt",
+            "labeled": base + "_labeled.csv", "log": base + "_imu.log"}
+
+
+def has_samples(path):
+    """True once the recording holds at least one sample row."""
+    try:
+        with open(path, errors="replace") as f:
+            return any(DATA_ROW.match(line) for line in f)
+    except OSError:
+        return False
+
+
+def log_tail(path, n=5):
+    try:
+        with open(path, errors="replace") as f:
+            return "".join(f.readlines()[-n:]).rstrip()
+    except OSError:
+        return "(no log)"
+
+
+def sudo(args, **kw):
+    """sudo -n: never prompts (the password was asked for up front)."""
+    return subprocess.run(["sudo", "-n"] + args, **kw)
+
+
+class Recorder:
+    """imu_proc --record as a child process, started and stopped by this tool,
+    with posture-supervisor stopped around it."""
+
+    def __init__(self, paths, label):
+        self.paths, self.label = paths, label
+        self.proc, self.log, self.service_was_active = None, None, False
+
+    def start(self):
+        """Returns None when samples are arriving, else why not."""
+        active = subprocess.run(["systemctl", "is-active", "--quiet", SERVICE])
+        self.service_was_active = active.returncode == 0
+        if self.service_was_active:
+            print(f"stopping {SERVICE} (imu_proc needs the sensor to itself) ...")
+            if sudo(["systemctl", "stop", SERVICE]).returncode != 0:
+                return f"could not stop {SERVICE}"
+        cmd = [IMU_PROC, "--record", self.paths["record"]]
+        if self.label:
+            cmd += ["--record-label", self.label]
+        self.log = open(self.paths["log"], "w")
+        # stdin is not a terminal, so imu_proc takes no typed labels; its
+        # console line goes to the log instead of over the cues.
+        self.proc = subprocess.Popen(["sudo", "-n"] + cmd, stdin=subprocess.DEVNULL,
+                                     stdout=self.log, stderr=subprocess.STDOUT)
+        print(f"recording to {self.paths['record']}; waiting for samples ...")
+        deadline = time.monotonic() + START_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                return "imu_proc exited at start:\n" + log_tail(self.paths["log"])
+            if has_samples(self.paths["record"]):
+                return None
+            time.sleep(0.2)
+        return (f"no samples after {START_TIMEOUT_S:.0f} s (sensor plugged in?):\n"
+                + log_tail(self.paths["log"]))
+
+    def check(self):
+        """For the cue loop: an error text once imu_proc has stopped."""
+        if self.proc and self.proc.poll() is not None:
+            return ("the recording stopped (imu_proc exited); see "
+                    + self.paths["log"] + "\n" + log_tail(self.paths["log"]))
+        return None
+
+    def stop(self):
+        """Stops imu_proc as Ctrl+C would (it closes the file cleanly), then
+        restarts the service if it was running. Safe to call twice."""
+        if self.proc and self.proc.poll() is None:
+            # sudo passes SIGINT on to imu_proc; we may signal sudo because
+            # its real user id is ours.
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    print("imu_proc did not stop; stop it by hand (sudo pkill imu_proc)")
+        if self.log:
+            self.log.close()
+            self.log = None
+        if self.service_was_active:
+            print(f"starting {SERVICE} again ...")
+            if sudo(["systemctl", "start", SERVICE]).returncode != 0:
+                print(f"could not start {SERVICE}: sudo systemctl start {SERVICE}")
+            self.service_was_active = False
+
+
+def add_labels(paths):
+    """Runs tools/sync_labels.py: recording + sidecar -> labeled recording."""
+    return subprocess.run([sys.executable, os.path.join(HERE, "sync_labels.py"),
+                           paths["record"], paths["sidecar"], paths["labeled"]]).returncode
 
 
 def bar(left, total, width=40):
@@ -152,7 +280,9 @@ def screen(plan, i, left, paused, color=True):
     return lines
 
 
-def run(plan, labeler, bell):
+def run(plan, labeler, bell, check=None, done_text="Stop the recording now."):
+    """Shows the cues. check() returns an error text when the session must stop
+    (the recorder died), else None. Returns 0 when all cues ran, 1 if stopped."""
     import termios
     import tty
 
@@ -174,6 +304,11 @@ def run(plan, labeler, bell):
                 sys.stdout.flush()
                 if paused_at is None and left <= 0:
                     break
+                problem = check() if check else None
+                if problem:
+                    labeler.mark("IGNORE stopped")
+                    sys.stdout.write("\033[H\033[J\n   STOPPED: " + problem + "\n")
+                    return 1
                 r, _, _ = select.select([sys.stdin], [], [], 0.25)
                 if not r:
                     continue
@@ -190,7 +325,7 @@ def run(plan, labeler, bell):
                         paused_at = None
                         labeler.mark(lab)
         labeler.mark("IGNORE done")
-        sys.stdout.write("\033[H\033[J\n   DONE - you can relax. Stop the recording now.\n")
+        sys.stdout.write("\033[H\033[J\n   DONE - you can relax. " + done_text + "\n")
         return 0
     except KeyboardInterrupt:
         labeler.mark("IGNORE stopped")
@@ -248,13 +383,55 @@ def self_test():
     buf = io.StringIO()
     print_plan(plan, 7, buf)
     assert "seed 7" in buf.getvalue()
+
+    # --record session pieces that don't need sudo or a sensor.
+    p = session_paths("/x/bench/c3.csv")
+    assert p == {"record": "/x/bench/c3.csv", "sidecar": "/x/bench/c3_sync.txt",
+                 "labeled": "/x/bench/c3_labeled.csv", "log": "/x/bench/c3_imu.log"}, p
+    assert session_paths("/x/c3")["labeled"] == "/x/c3_labeled.csv"
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        rec_path = os.path.join(d, "r.csv")
+        assert not has_samples(rec_path)                     # not there yet
+        with open(rec_path, "w") as f:
+            f.write("# imu_proc recording: label=t\n# t_ns: ...\nt_ns,ax,ay,az,temp,gx,gy,gz\n")
+        assert not has_samples(rec_path)                     # header only
+        with open(rec_path, "a") as f:
+            f.write("96977672000000,1,2,3,4,5,6,7\n")
+        assert has_samples(rec_path)
+
+        side = os.path.join(d, "s.txt")
+        with open(side, "w") as f:
+            f.write("old run LABEL GOOD upright\n")
+        lab = Labeler(side, None, fresh=True)               # a new session starts empty
+        lab.mark("GOOD upright")
+        lab.close()
+        with open(side) as f:
+            got = f.readlines()
+        assert len(got) == 1 and got[0].endswith(" LABEL GOOD upright\n"), got
+
+        class FakeProc:
+            def __init__(self, code):
+                self.code = code
+
+            def poll(self):
+                return self.code
+
+        r = Recorder(session_paths(rec_path), None)
+        assert r.check() is None                             # nothing started
+        r.proc = FakeProc(None)
+        assert r.check() is None                             # running
+        r.proc = FakeProc(1)
+        assert "recording stopped" in r.check()              # exited early
     print("posture_cue: self-test passed")
     return 0
 
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--sidecar", help="label file for tools/sync_labels.py (appended)")
+    ap.add_argument("--record", help="run the whole session: record to this file (normal)")
+    ap.add_argument("--record-label", help="label stored in the recording's header")
+    ap.add_argument("--sidecar", help="cues only: label file for tools/sync_labels.py (appended)")
     ap.add_argument("--cam-labels", help="also append 'UTC LABEL name' lines here (camera file)")
     ap.add_argument("--hold", type=int, default=30)
     ap.add_argument("--calib", type=int, default=15)
@@ -273,10 +450,12 @@ def main(argv):
     if a.plan_only:
         print_plan(plan, seed)
         return 0
-    if not a.sidecar:
-        ap.error("--sidecar is required (or use --plan-only)")
+    if bool(a.record) == bool(a.sidecar):
+        ap.error("give --record FILE (normal) or --sidecar FILE (cues only), not both")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         ap.error("needs a terminal for the display and keys")
+    if a.record:
+        return session(a, plan, seed)
     print_plan(plan, seed)
     print(f"\nlabels go to {a.sidecar}" + (f" and {a.cam_labels}" if a.cam_labels else ""))
     print("Start the recording first. Press Enter to begin (the first cue is calibration).")
@@ -290,6 +469,58 @@ def main(argv):
     finally:
         labeler.close()
         print(f"{labeler.count} labels written to {a.sidecar}; seed {seed}")
+
+
+def session(a, plan, seed):
+    """--record: recording, cues and labeling in one go (see the top of the file)."""
+    paths = session_paths(os.path.expanduser(a.record))
+    if os.path.exists(paths["record"]):
+        print(f"posture_cue: {paths['record']} exists; pick a new name (nothing was changed)",
+              file=sys.stderr)
+        return 2
+    if not os.access(IMU_PROC, os.X_OK):
+        print(f"posture_cue: {IMU_PROC} not found; run make first", file=sys.stderr)
+        return 2
+    print_plan(plan, seed)
+    print(f"\nrecording {paths['record']}, labels {paths['sidecar']}, "
+          f"labeled copy {paths['labeled']}")
+    print("Press Enter to start. The first cue (calibration) appears once the recording runs.")
+    try:
+        input()
+        if subprocess.run(["sudo", "-v"]).returncode != 0:      # the only password prompt
+            print("posture_cue: sudo failed; nothing was started", file=sys.stderr)
+            return 1
+    except (EOFError, KeyboardInterrupt):
+        return 1
+
+    rec = Recorder(paths, a.record_label)
+    labeler = None
+    rc = 1
+    try:
+        problem = rec.start()
+        if problem:
+            print("posture_cue: " + problem, file=sys.stderr)
+            return 1
+        labeler = Labeler(paths["sidecar"], a.cam_labels, fresh=True)
+        rc = run(plan, labeler, not a.no_bell, check=rec.check,
+                 done_text="Stopping the recording ...")
+    except KeyboardInterrupt:
+        rc = 1
+    finally:
+        if labeler:
+            labeler.close()
+        rec.stop()
+    if labeler is None or labeler.count == 0:
+        return 1
+    print(f"{labeler.count} labels; seed {seed}" + ("" if rc == 0 else "  (session stopped early)"))
+    if add_labels(paths) != 0:
+        print("posture_cue: labeling failed; the recording and labels are kept, rerun\n"
+              f"  python3 tools/sync_labels.py {paths['record']} {paths['sidecar']} {paths['labeled']}",
+              file=sys.stderr)
+        return 1
+    print(f"\nnext: build/filter_replay --config /etc/posture/posture.conf "
+          f"{paths['labeled']} FILT.csv")
+    return rc
 
 
 if __name__ == "__main__":
