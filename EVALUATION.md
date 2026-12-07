@@ -645,3 +645,30 @@ kept alongside.
 Session 4: typing, reading and phone only). The natural3 and mae1 figures above include the drink holds and stay as
 measured. Drinking caused most of the false alarms in both sessions, so later results without it will look better
 for that reason alone and say nothing about drinking; any comparison with natural3 or mae1 must name this.
+
+## natural3 and mae1 re-scored without the drink holds (team decision 2026-12-07; chosen after the fact)
+
+Same recordings, definitions, 12 deg margin, `--gap 2`, `--skip 5 --max-hold 36` and baseline method as the two
+sections above; only the pooled groups change: GOOD = reading_good + typing_good + phone_good, BAD = reading_bad +
+typing_bad + phone_bad (`--group`, commit 481ea31). The as-measured tables above stay as they are. **Drinking was
+left out after it was seen to cause most of the misses, so these figures are expected to look better for that
+reason alone and say nothing about drinking.** Live camera, camera only, scripted, no IMU, not replay.
+
+Share of seconds inside a run of N or more at 12 deg below the person's own sit-tall baseline:
+
+| Person (baseline) | Pooled | Seconds | N >= 3 | N >= 5 | N >= 10 |
+|---|---|---|---|---|---|
+| Tiffany, natural3 (87.0 deg) | GOOD | 120 | 0 % | 0 % | 0 % |
+| | BAD | 127 | 98 % | 97 % | 93 % |
+| Maeve, mae1 (79.1 deg) | GOOD | 138 | 0 % | 0 % | 0 % |
+| | BAD | 129 | 97 % | 94 % | 81 % |
+
+Per-second share beyond 12 deg with no dwell: Tiffany GOOD 2 %, BAD 98 %; Maeve GOOD 4 %, BAD 97 %. BAD by activity at
+N >= 5: typing 91 % (Tiffany) and 95 % (Maeve), reading 100 % and 100 %, phone 100 % and 85 %.
+
+With a 5 s dwell both people meet the camera-only false-alarm (< 5 %) and detection (>= 85 %) levels on these three
+activities; at a 10 s dwell Maeve's detection (81 %) falls below 85 %. The earlier statement that the natural3 numbers
+did not carry over to Maeve holds for the all-activity scoring; without drink they do. Limits: two people, one
+scripted session each, no held-out data (the margin was chosen from natural3), camera only so this is not the fused
+result (target: fused false positives < 5 %, detection >= 85 %, better than either sensor alone), and drinking, the
+hardest activity, is not covered. Not run: the margin sweep for Maeve without drink.
