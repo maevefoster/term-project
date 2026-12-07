@@ -193,3 +193,5 @@ until those runs passed.
   timer pause in `fusion.c`, the `--camcheck` wait for a valid pitch, and tests. Not yet built on the Pi.
 - **Decided (same day, after the F1 rescore):** we chose `fusion_rule = or` with pitch 7/4 (a deviation from the M2
   AND gate). Claude set them in `deploy/posture.conf` and recorded the decision and evidence in DESIGN.md item 8.
+- **F2 (same day):** second sitter, scored by REPLAY; we kept 7/4 and 12/8 (no sweep). Claude recorded the results, the decision and the per-hold analysis in
+  EVALUATION.md.

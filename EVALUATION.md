@@ -808,3 +808,37 @@ only to separate that session problem from the rule, not as the reported result.
 camera gaps used to fall back to the IMU-only rule (pitch 7/4 alone), and now they keep the AND rule, so a
 back-only slouch needs the CVA too. Only OR beats each sensor alone; OR 7/4 is closest to the targets (85 %
 detection still missed on the standard denominator; false positives met).
+
+## F2: second fused session, scored by REPLAY (2026-12-07)
+
+**Session:** live on the Pi, the other team member as sitter, same protocol and tools as F1
+(`posture_cue.py --trace ~/bench/f2.csv --camcheck`, which now waits for a valid pitch), 28 cues, 13.8 min.
+Calibration landed in the first hold this time (`CALIBRATED pitch_base_deg=6.60 cva_base_deg=75.07`, 5 s in).
+REPLAY with `/etc/posture/posture.conf` of commit 4f6420d (OR, pitch 7/4, CVA 12/8, `cam_hold_s = 2`), scored
+as F1 (first 5 s after each label skipped, UNKNOWN in the denominators).
+
+| Run | Detection | False positives | UNKNOWN of 538 scored s |
+|---|---|---|---|
+| IMU only (7/4) | 80.5 % | 0.0 % | 2 |
+| Camera only (12/8) | 78.1 % | 0.0 % | 6 |
+| Both, OR (shipped) | **80.8 %** | **0.0 %** | 2 |
+| Both, AND | 78.1 % | 0.0 % | 2 |
+
+**Targets:** detection >= 85 %: **missed** (80.8 %); false positives < 5 %: met; fused better than either sensor
+alone: met by OR, by a small margin (80.8 vs 80.5 and 78.1 %).
+
+**Where the misses are (58 SLOUCH seconds, OR run):**
+- *Two mild holds:* 5 of 25 and 0 of 25 seconds. Mean deviations there were pitch +5.9 / +4.0 deg and CVA
+  +9.0 / +7.5 deg, under both thresholds (7 and 12). The third mild hold (pitch +9.7, CVA +14.0) scored 21/26.
+- *The 5 s dwell:* in holds that were caught, SLOUCH arrived 6-9 s after the cue, so 1-4 scored seconds per hold
+  are the dwell itself (about 13 seconds in all).
+- *GOOD holds:* mean pitch deviation -6.2 to +1.6 deg and CVA deviation -10.6 to +0.8 deg, well below the
+  thresholds (no false positives). The IMU baseline did not drift the way it did in F1.
+
+**Reading:** with a good calibration, each sensor alone is near 80 %; the remaining gap is the mild slouch,
+which sits below the current thresholds for this sitter, plus the dwell. Lower thresholds are a team decision and
+must be checked on F1 too (F1's upright holds drifted 5-16 deg in pitch).
+
+**Decision after F2 (team, 2026-12-07):** keep pitch 7/4 and CVA 12/8 with OR; no lower-threshold sweep. The
+85 % detection target stays **missed** on both fused sessions (F1 70.2 %, F2 80.8 %, REPLAY), with false
+positives met (0.8 % and 0.0 %). The known misses are mild slouches below both thresholds and the 5 s dwell.
