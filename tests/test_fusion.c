@@ -304,12 +304,50 @@ static void test_rezero(void)
     CHECK(out.event_name[0] == '\0' && NEAR(s.base_pitch, 0, 1e-9));
 }
 
+/* fusion_rule = or: either sensor bad is enough (DESIGN.md item 8 is open;
+ * the setting lets both rules be scored on one session). = and behaves like
+ * unset (M2). */
+static void test_both_or_rule(void)
+{
+    char extra[256];
+    struct posture_params p;
+    struct fusion_state s;
+    struct fusion_output out;
+
+    snprintf(extra, sizeof extra, "%sfusion_rule = or\n", BOTH);
+    p = params(BASE, extra);
+    calibrated(&s, &p, (struct tick){ .imu = 1, .cam = 1, .cva = 50 });
+    out = repeat(&s, &p, (struct tick){ .imu = 1, .cam = 1, .cva = 50 }, 3);
+    CHECK(out.state == POSTURE_GOOD && strcmp(out.rule, "both") == 0);
+    CHECK(strstr(out.note, "both/or") != NULL);
+
+    /* Pitch bad, camera good: with OR that is a slouch after the dwell. */
+    out = repeat(&s, &p, (struct tick){ .imu = 1, .pitch = 12, .cam = 1, .cva = 49 }, 4);
+    CHECK(out.state == POSTURE_GOOD);
+    out = run(&s, &p, (struct tick){ .imu = 1, .pitch = 12, .cam = 1, .cva = 49 });
+    CHECK(out.state == POSTURE_SLOUCH);
+    /* Pitch good again but the CVA bad: still bad, stays SLOUCH. */
+    out = repeat(&s, &p, (struct tick){ .imu = 1, .pitch = 0, .cam = 1, .cva = 40 }, 6);
+    CHECK(out.state == POSTURE_SLOUCH);
+    /* Both good for good_dwell_s: GOOD. */
+    out = repeat(&s, &p, (struct tick){ .imu = 1, .pitch = 0, .cam = 1, .cva = 50 }, 3);
+    CHECK(out.state == POSTURE_GOOD);
+
+    /* fusion_rule = and is the M2 rule: pitch bad alone is not a slouch. */
+    snprintf(extra, sizeof extra, "%sfusion_rule = and\n", BOTH);
+    p = params(BASE, extra);
+    calibrated(&s, &p, (struct tick){ .imu = 1, .cam = 1, .cva = 50 });
+    out = repeat(&s, &p, (struct tick){ .imu = 1, .pitch = 12, .cam = 1, .cva = 49 }, 10);
+    CHECK(out.state == POSTURE_GOOD && strstr(out.note, "both/and") != NULL);
+}
+
 int main(void)
 {
     test_calibration();
     test_imu_only_dwell_and_band();
     test_missing_setting();
     test_both_and_rule();
+    test_both_or_rule();
     test_cam_only();
     test_away();
     test_rezero();

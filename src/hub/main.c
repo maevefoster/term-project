@@ -25,9 +25,12 @@
 #include <sys/stat.h>
 #include <sys/timerfd.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "applog.h"
+#include "cam_gate.h"
+#include "hub_trace.h"
 #include "fusion.h"
 #include "heartbeat.h"
 #include "hub_checks.h"
@@ -95,6 +98,8 @@ struct hub {
 
     /* Fusion state machine (fusion.c), run on the 1 Hz tick. */
     struct fusion_state fus;
+    struct cam_gate cam_gate;  /* when the camera counts (cam_gate.h) */
+    struct hub_trace trace;    /* SIGUSR2: record IMU_DATA/CAM_DATA (hub_trace.h) */
     enum posture_state posture;
     int64_t posture_since_ns;  /* when the current posture began */
     uint64_t posture_s[4];     /* seconds in each posture since start */
@@ -245,12 +250,14 @@ static void handle_msg(struct hub *h, struct hub_link *l, const void *buf, size_
     switch (hdr.type) {
     case MSG_IMU_DATA:
         memcpy(&l->last_imu, buf, sizeof l->last_imu);
+        hub_trace_imu(&h->trace, now, &l->last_imu);
         /* pitch_valid isn't required until the filter exists. */
         hub_source_data(&l->st, now, (enum sensor_status)hdr.status,
                         hdr.status == SENSOR_OK);
         break;
     case MSG_CAM_DATA:
         memcpy(&l->last_cam, buf, sizeof l->last_cam);
+        hub_trace_cam(&h->trace, now, &l->last_cam);
         hub_source_data(&l->st, now, (enum sensor_status)hdr.status,
                         hdr.status == SENSOR_OK && l->last_cam.cva_valid);
         break;
@@ -479,6 +486,42 @@ static void check_config(struct hub *h)
         load_config(h, "file_changed");
 }
 
+/* Ends the trace, if one is running, and logs why. */
+static void trace_stop(struct hub *h, const char *reason)
+{
+    if (!h->trace.f)
+        return;
+    if (hub_trace_stop(&h->trace) < 0)
+        applog_write(&h->log, "HUB_ERROR", "op=trace_close path=%s errno=%d", h->trace.path,
+                     errno);
+    applog_write(&h->log, "TRACE_STOP", "path=%s rows=%llu bytes=%lld reason=%s",
+                 h->trace.path, h->trace.rows, h->trace.bytes, reason);
+}
+
+/* SIGUSR2: start a trace next to the log, or stop the running one. */
+static void trace_toggle(struct hub *h)
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    char stamp[32], utc[32];
+
+    if (h->trace.f) {
+        trace_stop(h, "signal");
+        return;
+    }
+    if (!gmtime_r(&now, &tm) || !strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm) ||
+        !strftime(utc, sizeof utc, "%Y-%m-%dT%H:%M:%SZ", &tm)) {
+        snprintf(stamp, sizeof stamp, "%lld", (long long)now);
+        snprintf(utc, sizeof utc, "unknown");
+    }
+    if (hub_trace_start(&h->trace, h->log_dir, stamp, utc) < 0) {
+        applog_write(&h->log, "HUB_ERROR", "op=trace_start dir=%s errno=%d", h->log_dir, errno);
+        return;
+    }
+    applog_write(&h->log, "TRACE_START", "path=%s cap_bytes=%lld", h->trace.path,
+                 (long long)HUB_TRACE_CAP);
+}
+
 /* The saved baseline (<log dir>/calibration), so a hub restart doesn't
  * need a new calibration. Written atomically (temp file, fsync, rename). */
 static void save_calibration(struct hub *h)
@@ -585,13 +628,14 @@ static void write_status(struct hub *h, int64_t now, enum hub_mode mode,
                "pitch_deg=%s\npitch_dev=%s\npitch_on=%s\npitch_off=%s\n"
                "cva_deg=%s\ncva_dev=%s\ncva_on=%s\ncva_off=%s\nmotion_dps=%.1f\n"
                "calibrated=%d\ncalibrating=%d\ncalib_done_s=%d\ncalib_total_s=%d\n"
-               "config_version=%u\nimu=%s\ncam=%s\nnote=%s\n",
+               "config_version=%u\nimu=%s\ncam=%s\ncam_counts=%d\ntrace=%s\nnote=%s\n",
             (long)getpid(), (double)now / NS_PER_S, posture_state_name(h->posture),
             (long long)((now - h->posture_since_ns) / NS_PER_S), hub_mode_name(mode), out->rule,
             pitch, pd, on, off, cva, cd, con, coff, (double)in->motion_dps,
             h->fus.calibrated, out->calibrating, out->calib_done_s, out->calib_total_s,
             h->params_version, hub_source_why(&h->links[MSG_SRC_IMU].st, now),
-            hub_source_why(&h->links[MSG_SRC_CAM].st, now), out->note);
+            hub_source_why(&h->links[MSG_SRC_CAM].st, now), h->cam_gate.counting,
+            h->trace.f ? h->trace.path : "none", out->note);
     if (fclose(f) != 0 || rename(h->status_tmp, h->status_path) < 0) {
         if (!h->status_failed_logged)
             applog_write(&h->log, "HUB_ERROR", "op=status_write path=%s errno=%d",
@@ -618,7 +662,9 @@ static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
         in.pitch_deg = imu->last_imu.pitch_deg;
         in.motion_dps = imu->last_imu.motion_dps;
     }
-    in.cam_usable = hub_source_fresh(&cam->st, now);
+    /* Only while the gate says the camera counts, and only a CVA from this
+     * tick: during a short marker gap the IMU decides alone (cam_gate.h). */
+    in.cam_usable = h->cam_gate.counting && hub_source_fresh(&cam->st, now);
     if (in.cam_usable) {
         in.cva_deg = cam->last_cam.cva_deg;
         in.cva_confidence = cam->last_cam.confidence;
@@ -679,8 +725,17 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
     struct hub_link *imu = &h->links[MSG_SRC_IMU];
     struct hub_link *cam = &h->links[MSG_SRC_CAM];
     struct hub_link *sup = &h->links[MSG_SRC_SUP];
-    enum hub_mode m = hub_mode_eval(hub_source_fresh(&imu->st, now),
-                                    hub_source_fresh(&cam->st, now));
+    /* The camera is present when it sends fresh, non-ABSENT messages (with
+     * or without markers); the gate turns that and this tick's CVA into
+     * "counts" with the cam_acquire_s / cam_lost_s delays. */
+    int cam_present = cam->st.connected && cam->st.have_msg &&
+                      now - cam->st.last_rx_ns <= HUB_STALE_NS &&
+                      cam->st.status != SENSOR_ABSENT;
+    enum hub_mode m;
+
+    (void)cam_gate_step(&h->cam_gate, now, cam_present, hub_source_fresh(&cam->st, now),
+                        h->params.cam_acquire_s, h->params.cam_lost_s);
+    m = hub_mode_eval(hub_source_fresh(&imu->st, now), h->cam_gate.counting);
 
     /* From the 1 Hz tick, so a stuck event loop stops the heartbeats. */
     heartbeat_beat(&h->hb, now);
@@ -693,6 +748,16 @@ static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_sum
         (void)applog_sync(&h->log); /* mode changes reach the disk at once */
     }
     check_config(h);
+    switch (hub_trace_tick(&h->trace)) {
+    case 1:
+        trace_stop(h, "cap");
+        break;
+    case -1:
+        trace_stop(h, "write_error");
+        break;
+    default:
+        break;
+    }
     run_fusion(h, now, m);
     if (now >= *next_summary && h->summaries_suspended) {
         h->suppressed_1h++;
@@ -746,6 +811,7 @@ static int setup_timer_and_signals(struct hub *h)
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGHUP);  /* reload the settings file */
     sigaddset(&mask, SIGUSR1); /* recalibrate (tools/posture_watch.py, key c) */
+    sigaddset(&mask, SIGUSR2); /* trace on/off (tools/posture_cue.py --trace) */
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
         return -1;
     h->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
@@ -827,6 +893,8 @@ int main(int argc, char **argv)
     h.config_path = POSTURE_CONFIG_DEFAULT;
     posture_params_clear(&h.params);
     fusion_init(&h.fus);
+    cam_gate_init(&h.cam_gate);
+    hub_trace_init(&h.trace);
     h.posture = POSTURE_UNKNOWN;
     h.links[MSG_SRC_IMU] = (struct hub_link){ .sock_name = "imu.sock", .proc = "imu_proc",
                                               .label = "imu", .src = MSG_SRC_IMU,
@@ -993,6 +1061,8 @@ int main(int argc, char **argv)
                     load_config(&h, "sighup");
                 else if (si.ssi_signo == SIGUSR1)
                     h.calib_request = 1;
+                else if (si.ssi_signo == SIGUSR2)
+                    trace_toggle(&h);
                 else
                     stop = 1;
                 break;
@@ -1008,6 +1078,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < HUB_NLINKS; i++)
         if (h.links[i].fd >= 0)
             read_conn(&h, i);
+    trace_stop(&h, "hub_stop");
     applog_write(&h.log, "HUB_STOP", "reason=%s mode=%s mode_changes=%llu posture=%s "
                  "log_failures=%lu", exit_code ? "fatal" : "signal", hub_mode_name(h.mode),
                  (unsigned long long)h.mode_changes, posture_state_name(h.posture),

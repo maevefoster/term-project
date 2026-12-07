@@ -5,14 +5,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #define LINE_MAX_LEN 255
 
 #define NUM(field, lo, hi, unit, help) \
-    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_NUMBER, (lo), (hi), (unit), (help) }
+    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_NUMBER, (lo), (hi), (unit), (help), NULL }
 #define AXIS(field, help) \
-    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_AXIS, -3, 3, "", (help) }
+    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_AXIS, -3, 3, "", (help), NULL }
+#define CHOICE(field, words, help) \
+    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_CHOICE, 1, 9, "", (help), (words) }
 
 /* The settings both processes know. Ranges only catch typos (a 900 instead
  * of 9.0); choosing values is a team decision recorded in DESIGN.md. */
@@ -31,6 +34,9 @@ const struct posture_param_def posture_param_defs[] = {
     NUM(min_cva_confidence, 0, 1, "", "CVA readings below this confidence are ignored"),
     NUM(slouch_dwell_s, 0, 120, "s", "bad for this long before SLOUCH"),
     NUM(good_dwell_s, 0, 120, "s", "good for this long before GOOD again"),
+    CHOICE(fusion_rule, "and|or", "both sensors: bad needs pitch AND CVA (M2), or either (or)"),
+    NUM(cam_acquire_s, 0, 60, "s", "valid CVA this long in a row before the camera counts"),
+    NUM(cam_lost_s, 0, 120, "s", "no valid CVA this long before the camera stops counting"),
     NUM(imu_only_slouch_on_deg, 0, 90, "deg", "IMU-only: pitch deviation that counts as bad"),
     NUM(imu_only_slouch_off_deg, 0, 90, "deg", "IMU-only: pitch deviation good again"),
     NUM(imu_only_slouch_dwell_s, 0, 120, "s", "IMU-only: bad for this long before SLOUCH"),
@@ -80,12 +86,49 @@ void posture_params_clear(struct posture_params *p)
         *field(p, i) = NAN;
 }
 
+/* Word number n (1-based) of "a|b|c" into out; "?" if there is none. */
+static void choice_word(const char *choices, int n, char *out, size_t cap)
+{
+    const char *s = choices;
+
+    for (int k = 1; s && k < n; k++) {
+        s = strchr(s, '|');
+        if (s)
+            s++;
+    }
+    if (!s || n < 1) {
+        snprintf(out, cap, "?");
+        return;
+    }
+    snprintf(out, cap, "%.*s", (int)strcspn(s, "|"), s);
+}
+
+/* The 1-based number of `word` in "a|b|c" (any case), or 0. */
+static int parse_choice(const char *choices, const char *word)
+{
+    const char *s = choices;
+    size_t wl = strlen(word);
+
+    for (int k = 1; s && *s; k++) {
+        size_t n = strcspn(s, "|");
+
+        if (n == wl && strncasecmp(s, word, n) == 0)
+            return k;
+        s += n;
+        if (*s == '|')
+            s++;
+    }
+    return 0;
+}
+
 void posture_param_text(size_t i, double v, char *out, size_t cap)
 {
     if (!posture_param_set(v))
         snprintf(out, cap, "unset");
     else if (posture_param_defs[i].kind == POSTURE_PARAM_AXIS)
         snprintf(out, cap, "%c%c", v < 0 ? '-' : '+', "xyz"[posture_axis_index(v)]);
+    else if (posture_param_defs[i].kind == POSTURE_PARAM_CHOICE)
+        choice_word(posture_param_defs[i].choices, (int)v, out, cap);
     else
         snprintf(out, cap, "%g", v);
 }
@@ -164,6 +207,17 @@ static int parse_line(char *line, long lineno, struct posture_params *p, int *se
             return -1;
         }
         *field(p, (size_t)i) = code;
+        return 0;
+    }
+    if (posture_param_defs[i].kind == POSTURE_PARAM_CHOICE) {
+        int k = parse_choice(posture_param_defs[i].choices, val);
+
+        if (k == 0) {
+            snprintf(err, err_cap, "line %ld: '%s' value '%.20s' is not one of %s", lineno,
+                     posture_param_defs[i].name, val, posture_param_defs[i].choices);
+            return -1;
+        }
+        *field(p, (size_t)i) = k;
         return 0;
     }
     errno = 0;

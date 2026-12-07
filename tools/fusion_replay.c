@@ -1,21 +1,32 @@
-/* fusion_replay: runs the fusion state machine (src/hub/fusion.c, the same
- * file hub uses live) over a recorded session, offline, with any settings
- * file. Part of the posture workbench.
+/* fusion_replay: runs the camera gate and the fusion state machine
+ * (src/hub/cam_gate.c and src/hub/fusion.c, the same files hub uses live)
+ * over a recorded session, offline, with any settings file. Part of the
+ * posture workbench.
  *
  * Usage:
- *   fusion_replay --config posture.conf [--set name=value ...] FILTERED.csv [OUT.csv]
+ *   fusion_replay --config posture.conf [--set name=value ...] [--calib-label TEXT]
+ *                 [--trace] [--sensors both|imu|cam] INPUT.csv [OUT.csv]
  *
- * FILTERED.csv is filter_replay's output (an imu_proc --record recording
- * run through imu_filter.c). Hub's 1 Hz tick is simulated: every second the
- * latest sample is handed to fusion_step() the way hub hands it the latest
- * IMU_DATA (motion = the peak motion since the previous tick), and the IMU
- * counts as unusable when its latest sample is more than 2 s old (a gap in
- * the recording). Recordings hold no camera data, so the camera is always
- * unusable: these are DEGRADED(imu-only) replays, and AWAY can't occur.
- * Calibration runs at the start of the recording, as it would live, so
- * sessions should begin sitting upright.
+ * Two kinds of input:
+ *  - default: filter_replay's output (an imu_proc --record recording run
+ *    through imu_filter.c). IMU only: these are DEGRADED(imu-only) replays,
+ *    and AWAY can't occur.
+ *  - --trace: a hub trace (src/hub/hub_trace.h; tools/posture_cue.py
+ *    --trace records one with labels): every IMU_DATA and CAM_DATA message
+ *    hub received, so both sensors, the camera gate and AWAY are replayed.
  *
- * --calib-label TEXT holds calibration off until a sample's label starts
+ * Hub's 1 Hz tick is simulated: every second the latest message of each
+ * sensor is handed over the way hub hands it to fusion_step() (IMU motion
+ * = the peak since the previous tick). A sensor whose latest message is
+ * more than 2 s old is stale, as in hub. The camera counts only through the
+ * gate (cam_acquire_s, cam_lost_s), and only a fresh valid CVA is passed.
+ *
+ * --sensors (traces only) hides a sensor, to score each one alone on the
+ * same session: imu = the camera is treated as unplugged throughout;
+ * cam = the IMU is hidden once calibration is done (calibration needs the
+ * IMU pitch, so the person calibrates with both, as they would live).
+ *
+ * --calib-label TEXT holds calibration off until the current label starts
  * with TEXT (case ignored), e.g. --calib-label "GOOD upright": the replay
  * then calibrates during the first such hold, the way a person presses c
  * while sitting upright, and never on a slouch at the start (C3, 2026-12-07:
@@ -27,7 +38,8 @@
  *   for v in 8 10 12; do fusion_replay --config c.conf --set imu_only_slouch_on_deg=$v in.csv out_$v.csv; done
  *
  * Output: one row per tick, a REPLAY header comment first:
- *   t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,state,label,event,note
+ *   t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,cam_counts,cva_deg,cva_dev,
+ *   state,label,event,note
  * Score it against the labels with tools/posture_eval.py score.
  */
 #include <errno.h>
@@ -38,62 +50,46 @@
 #include <string.h>
 #include <strings.h>
 
+#include "cam_gate.h"
 #include "fusion.h"
 #include "hub_state.h"
+#include "msg.h"
 #include "posture_params.h"
 #include "timeutil.h"
 
 #define LINE_MAX_LEN 1024
 #define MAX_SETS     32
-#define NFIELDS      14
+#define NFIELDS      14  /* filter_replay output */
+#define TFIELDS      7   /* hub trace */
+#define LABEL_MAX    256
+#define STALE_S      ((double)HUB_STALE_NS / NS_PER_S)
 
-struct sample {
-    double t_s;
-    int valid;
-    double pitch_deg;
-    double motion_dps;
-    char label[256];
+enum sensors { SENSORS_BOTH, SENSORS_IMU, SENSORS_CAM };
+
+/* The latest message of one sensor. */
+struct src {
+    int have;
+    double t_s;          /* when it arrived */
+    int status;          /* enum sensor_status, -1 for a name we don't know */
+    int valid;           /* pitch_valid / cva_valid */
+    double value;        /* pitch_deg / cva_deg */
+    double confidence;   /* camera */
+    double motion_peak;  /* IMU: peak since the previous tick */
 };
 
-/* Parses one filter_replay data row:
- * t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,
- * accel_tilt_deg,motion_dps,state,label */
-static int parse_row(char *line, struct sample *s)
-{
-    char *field[NFIELDS];
-    char *p = line, *end;
-    size_t len = strlen(line);
-    int n = 0;
-
-    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
-        line[--len] = '\0';
-    field[n++] = p;
-    while (n < NFIELDS && (p = strchr(p, ',')) != NULL) {
-        *p++ = '\0';
-        field[n++] = p;
-    }
-    if (n != NFIELDS)
-        return -1;
-    s->t_s = strtod(field[0], &end);
-    if (end == field[0])
-        return -1;
-    s->valid = field[8][0] == '1';
-    s->pitch_deg = 0.0;
-    if (s->valid) {
-        s->pitch_deg = strtod(field[9], &end);
-        if (end == field[9])
-            return -1;
-    }
-    s->motion_dps = strtod(field[11], &end);
-    if (end == field[11])
-        s->motion_dps = 0.0;
-    len = strlen(field[13]); /* long labels are cut to fit */
-    if (len > sizeof s->label - 1)
-        len = sizeof s->label - 1;
-    memcpy(s->label, field[13], len);
-    s->label[len] = 0;
-    return 0;
-}
+struct replay {
+    FILE *out;
+    const struct posture_params *params;
+    const char *calib_label;
+    enum sensors sensors;
+    struct fusion_state fs;
+    struct cam_gate gate;
+    struct src imu, cam;
+    char label[LABEL_MAX];
+    double next_tick;
+    int started;
+    double state_s[4];
+};
 
 static void clean(char *s)
 {
@@ -102,63 +98,233 @@ static void clean(char *s)
             *s = ';';
 }
 
-/* --calib-label: may this tick's sample be used for calibration? */
-static int calib_allowed(const char *calib_label, const struct sample *last, int have_last)
+static void set_label(struct replay *r, const char *text)
 {
-    if (!calib_label)
-        return 1;
-    return have_last && strncasecmp(last->label, calib_label, strlen(calib_label)) == 0;
+    size_t len = strlen(text); /* long labels are cut to fit */
+
+    while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r'))
+        len--;
+    if (len > sizeof r->label - 1)
+        len = sizeof r->label - 1;
+    memcpy(r->label, text, len);
+    r->label[len] = '\0';
 }
 
-static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_params *params,
-                     double tick_s, const struct sample *last, int have_last, double motion,
-                     double *state_s, const char *calib_label)
+/* --calib-label: may this tick be used for calibration? */
+static int calib_allowed(const struct replay *r)
+{
+    return !r->calib_label ||
+           strncasecmp(r->label, r->calib_label, strlen(r->calib_label)) == 0;
+}
+
+static int fresh(const struct src *s, double tick_s)
+{
+    return s->have && tick_s - s->t_s <= STALE_S;
+}
+
+static void run_tick(struct replay *r, double tick_s)
 {
     struct fusion_input in;
     struct fusion_output o;
-    int imu_usable = have_last && tick_s - last->t_s <= (double)HUB_STALE_NS / NS_PER_S;
+    int imu_usable = fresh(&r->imu, tick_s) && r->imu.status == SENSOR_OK;
+    int cam_fresh = fresh(&r->cam, tick_s);
+    int cam_present = cam_fresh && r->cam.status != SENSOR_ABSENT;
+    int cam_valid = cam_present && r->cam.status == SENSOR_OK && r->cam.valid;
+    int cam_no_markers = cam_fresh && r->cam.status == SENSOR_NO_MARKERS;
     enum posture_state st;
+
+    if (r->sensors == SENSORS_IMU)
+        cam_present = cam_valid = cam_no_markers = 0;
+    if (r->sensors == SENSORS_CAM && r->fs.calibrated)
+        imu_usable = 0;
+    (void)cam_gate_step(&r->gate, (int64_t)(tick_s * NS_PER_S), cam_present, cam_valid,
+                        r->params->cam_acquire_s, r->params->cam_lost_s);
 
     memset(&in, 0, sizeof in);
     in.now_ns = (int64_t)(tick_s * NS_PER_S);
-    in.mode = hub_mode_eval(imu_usable, 0);
+    in.mode = hub_mode_eval(imu_usable, r->gate.counting);
     in.imu_usable = imu_usable;
     if (imu_usable) {
-        in.pitch_valid = last->valid;
-        in.pitch_deg = (float)last->pitch_deg;
-        in.motion_dps = (float)motion;
+        in.pitch_valid = r->imu.valid;
+        in.pitch_deg = (float)r->imu.value;
+        in.motion_dps = (float)r->imu.motion_peak;
     }
+    in.cam_usable = r->gate.counting && cam_valid;
+    if (in.cam_usable) {
+        in.cva_deg = (float)r->cam.value;
+        in.cva_confidence = (float)r->cam.confidence;
+    }
+    in.cam_no_markers = cam_no_markers;
     /* Not calibrated yet and not in the calibration hold: no pitch for the
      * calibration step, which then waits (and its hold restarts). */
-    if (!fs->calibrated && !calib_allowed(calib_label, last, have_last))
+    if (!r->fs.calibrated && !calib_allowed(r))
         in.pitch_valid = 0;
-    in.params = params;
+    in.params = r->params;
     in.params_version = 1;
-    fusion_step(fs, &in, &o);
+    fusion_step(&r->fs, &in, &o);
+    r->imu.motion_peak = 0.0;
+
     o.note[sizeof o.note - 1] = '\0';
     o.event[sizeof o.event - 1] = '\0';
     o.event_name[sizeof o.event_name - 1] = '\0';
     st = o.state;
     if (st != POSTURE_GOOD && st != POSTURE_SLOUCH && st != POSTURE_AWAY)
         st = POSTURE_UNKNOWN;
-    state_s[st] += 1.0;
+    r->state_s[st] += 1.0;
     clean(o.note);
     clean(o.event);
-    fprintf(out, "%.3f,%s,%s,%d,%d,", tick_s, hub_mode_name(in.mode), o.rule, imu_usable,
+    fprintf(r->out, "%.3f,%s,%s,%d,%d,", tick_s, hub_mode_name(in.mode), o.rule, imu_usable,
             in.pitch_valid);
     if (imu_usable && in.pitch_valid)
-        fprintf(out, "%.3f", (double)in.pitch_deg);
-    fputc(',', out);
+        fprintf(r->out, "%.3f", (double)in.pitch_deg);
+    fputc(',', r->out);
     if (!isnan(o.pitch_dev))
-        fprintf(out, "%.3f", o.pitch_dev);
-    fprintf(out, ",%s,%s,%s%s%s,%s\n", posture_state_name(st), have_last ? last->label : "",
-            o.event_name, o.event_name[0] ? " " : "", o.event, o.note);
+        fprintf(r->out, "%.3f", o.pitch_dev);
+    fprintf(r->out, ",%d,", r->gate.counting);
+    if (in.cam_usable)
+        fprintf(r->out, "%.3f", (double)in.cva_deg);
+    fputc(',', r->out);
+    if (!isnan(o.cva_dev))
+        fprintf(r->out, "%.3f", o.cva_dev);
+    fprintf(r->out, ",%s,%s,%s%s%s,%s\n", posture_state_name(st), r->label, o.event_name,
+            o.event_name[0] ? " " : "", o.event, o.note);
+}
+
+/* Runs every tick due before time t (they see the messages so far). The
+ * first tick comes 1 s after the first message, as hub's does. */
+static void advance(struct replay *r, double t)
+{
+    if (!r->started) {
+        r->next_tick = t + 1.0;
+        r->started = 1;
+    }
+    while (t > r->next_tick) {
+        run_tick(r, r->next_tick);
+        r->next_tick += 1.0;
+    }
+}
+
+/* Splits a CSV line into at most n fields (no quoting in these files). */
+static int split(char *line, char **field, int n)
+{
+    int k = 0;
+    char *p = line;
+    size_t len = strlen(line);
+
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
+        line[--len] = '\0';
+    field[k++] = p;
+    while (k < n && (p = strchr(p, ',')) != NULL) {
+        *p++ = '\0';
+        field[k++] = p;
+    }
+    return k;
+}
+
+/* One filter_replay data row:
+ * t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,
+ * accel_tilt_deg,motion_dps,state,label */
+static int filtered_row(struct replay *r, char *line)
+{
+    char *f[NFIELDS], *end;
+    double t, pitch = 0.0, motion;
+    int valid;
+
+    if (split(line, f, NFIELDS) != NFIELDS)
+        return -1;
+    t = strtod(f[0], &end);
+    if (end == f[0])
+        return -1;
+    valid = f[8][0] == '1';
+    if (valid) {
+        pitch = strtod(f[9], &end);
+        if (end == f[9])
+            return -1;
+    }
+    motion = strtod(f[11], &end);
+    if (end == f[11])
+        motion = 0.0;
+    advance(r, t);
+    set_label(r, f[13]);
+    r->imu.have = 1;
+    r->imu.t_s = t;
+    r->imu.status = SENSOR_OK;
+    r->imu.valid = valid;
+    r->imu.value = pitch;
+    if (motion > r->imu.motion_peak)
+        r->imu.motion_peak = motion;
+    return 0;
+}
+
+static int status_code(const char *name)
+{
+    static const enum sensor_status all[] = { SENSOR_OK, SENSOR_ABSENT, SENSOR_NO_MARKERS };
+
+    for (size_t i = 0; i < sizeof all / sizeof all[0]; i++)
+        if (strcmp(name, sensor_status_name(all[i])) == 0)
+            return (int)all[i];
+    return -1;
+}
+
+/* One hub trace row: t_ns,src,status,valid,value,motion_dps,confidence */
+static int trace_row(struct replay *r, char *line)
+{
+    char *f[TFIELDS], *end;
+    struct src *s;
+    double t;
+    long long t_ns;
+
+    if (split(line, f, TFIELDS) != TFIELDS)
+        return -1;
+    t_ns = strtoll(f[0], &end, 10);
+    if (end == f[0] || *end != '\0')
+        return -1;
+    if (strcmp(f[1], "imu") == 0)
+        s = &r->imu;
+    else if (strcmp(f[1], "cam") == 0)
+        s = &r->cam;
+    else
+        return -1;
+    t = (double)t_ns / NS_PER_S;
+    advance(r, t);
+    s->have = 1;
+    s->t_s = t;
+    s->status = status_code(f[2]);
+    s->valid = f[3][0] == '1';
+    s->value = s->valid ? strtod(f[4], NULL) : 0.0;
+    if (s == &r->imu) {
+        double motion = strtod(f[5], &end);
+
+        if (end != f[5] && motion > s->motion_peak)
+            s->motion_peak = motion;
+    } else {
+        s->confidence = s->valid ? strtod(f[6], NULL) : 0.0;
+    }
+    return 0;
+}
+
+/* "# label mono=SECONDS NAME" (tools/sync_labels.py, imu_proc --record):
+ * the ticks before it keep the old label. Returns 1 if it was one. */
+static int label_line(struct replay *r, const char *line)
+{
+    const char *p = line + strlen("# label mono=");
+    char *end;
+    double t;
+
+    if (strncmp(line, "# label mono=", strlen("# label mono=")) != 0)
+        return 0;
+    t = strtod(p, &end);
+    if (end == p || *end != ' ')
+        return 1; /* malformed: ignored */
+    advance(r, t);
+    set_label(r, end + 1);
+    return 1;
 }
 
 static void usage(const char *argv0)
 {
     fprintf(stderr, "usage: %s --config FILE [--set name=value ...] [--calib-label TEXT] "
-                    "FILTERED.csv [OUT.csv]\n",
+                    "[--trace] [--sensors both|imu|cam] INPUT.csv [OUT.csv]\n",
             argv0);
 }
 
@@ -168,20 +334,23 @@ int main(int argc, char **argv)
         { "config", required_argument, NULL, 'c' },
         { "set", required_argument, NULL, 's' },
         { "calib-label", required_argument, NULL, 'l' },
+        { "trace", no_argument, NULL, 't' },
+        { "sensors", required_argument, NULL, 'S' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
-    const char *config = NULL, *sets[MAX_SETS], *calib_label = NULL;
+    static const char *sensor_names[] = { "both", "imu", "cam" };
+    const char *config = NULL, *sets[MAX_SETS];
     struct posture_params params;
-    struct fusion_state fs;
-    struct sample cur, last = { 0 };
+    struct replay r;
     char line[LINE_MAX_LEN], err[POSTURE_ERR_MAX];
-    double next_tick = 0.0, state_s[4] = { 0 }, motion = 0.0;
-    int nsets = 0, have_last = 0, have_t0 = 0, opt;
+    int nsets = 0, trace = 0, opt;
     long bad = 0;
     FILE *in, *out = stdout;
 
-    while ((opt = getopt_long(argc, argv, "c:s:l:h", opts, NULL)) != -1) {
+    memset(&r, 0, sizeof r);
+    r.sensors = SENSORS_BOTH;
+    while ((opt = getopt_long(argc, argv, "c:s:l:tS:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             config = optarg;
@@ -194,7 +363,22 @@ int main(int argc, char **argv)
             sets[nsets++] = optarg;
             break;
         case 'l':
-            calib_label = optarg;
+            r.calib_label = optarg;
+            break;
+        case 't':
+            trace = 1;
+            break;
+        case 'S':
+            if (strcmp(optarg, "both") == 0)
+                r.sensors = SENSORS_BOTH;
+            else if (strcmp(optarg, "imu") == 0)
+                r.sensors = SENSORS_IMU;
+            else if (strcmp(optarg, "cam") == 0)
+                r.sensors = SENSORS_CAM;
+            else {
+                fprintf(stderr, "fusion_replay: --sensors takes both, imu or cam\n");
+                return 2;
+            }
             break;
         case 'h':
             usage(argv[0]);
@@ -206,6 +390,10 @@ int main(int argc, char **argv)
     }
     if (!config || argc - optind < 1 || argc - optind > 2) {
         usage(argv[0]);
+        return 2;
+    }
+    if (!trace && r.sensors != SENSORS_BOTH) {
+        fprintf(stderr, "fusion_replay: --sensors needs --trace (a filter_replay file is IMU only)\n");
         return 2;
     }
     if (posture_params_load(config, &params, err, sizeof err) < 0) {
@@ -226,14 +414,22 @@ int main(int argc, char **argv)
         fclose(in);
         return 1;
     }
+    r.out = out;
+    r.params = &params;
+    fusion_init(&r.fs);
+    cam_gate_init(&r.gate);
 
-    fusion_init(&fs);
-    fprintf(out, "# REPLAY of %s through src/hub/fusion.c, config %s", argv[optind], config);
+    fprintf(out, "# REPLAY of %s through src/hub/cam_gate.c and src/hub/fusion.c, config %s",
+            argv[optind], config);
     for (int i = 0; i < nsets; i++)
         fprintf(out, " --set %s", sets[i]);
-    if (calib_label)
-        fprintf(out, " --calib-label \"%s\"", calib_label);
-    fprintf(out, " (DEGRADED(imu-only), not a live run)\n");
+    if (r.calib_label)
+        fprintf(out, " --calib-label \"%s\"", r.calib_label);
+    if (trace)
+        fprintf(out, " --trace --sensors %s (hub trace, not a live run)\n",
+                sensor_names[r.sensors]);
+    else
+        fprintf(out, " (DEGRADED(imu-only), not a live run)\n");
     {
         size_t next = 0;
         char buf[400];
@@ -241,41 +437,33 @@ int main(int argc, char **argv)
         while (next < posture_param_count && posture_params_format(&params, &next, buf, sizeof buf))
             fprintf(out, "# settings %s\n", buf);
     }
-    fprintf(out, "t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,state,label,event,note\n");
+    fprintf(out, "t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,cam_counts,cva_deg,"
+                 "cva_dev,state,label,event,note\n");
 
     while (fgets(line, sizeof line, in)) {
-        if (line[0] == '#' || strncmp(line, "t_s,", 4) == 0)
+        if (line[0] == '#') {
+            if (trace)
+                (void)label_line(&r, line);
             continue;
-        if (parse_row(line, &cur) < 0) {
+        }
+        if (strncmp(line, "t_s,", 4) == 0 || strncmp(line, "t_ns,", 5) == 0)
+            continue;
+        if ((trace ? trace_row(&r, line) : filtered_row(&r, line)) < 0)
             bad++;
-            continue;
-        }
-        if (!have_t0) {
-            next_tick = cur.t_s + 1.0; /* hub's first tick comes 1 s after start */
-            have_t0 = 1;
-        }
-        /* Ticks that fall before this sample see the previous one. */
-        while (cur.t_s > next_tick) {
-            run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s, calib_label);
-            motion = 0.0;
-            next_tick += 1.0;
-        }
-        last = cur;
-        have_last = 1;
-        if (cur.motion_dps > motion)
-            motion = cur.motion_dps;
     }
-    if (have_last && last.t_s >= next_tick - 1e-9)
-        run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s, calib_label);
+    /* A last tick if the data reaches it (as before for filter_replay files). */
+    if (r.started && ((r.imu.have && r.imu.t_s >= r.next_tick - 1e-9) ||
+                      (r.cam.have && r.cam.t_s >= r.next_tick - 1e-9)))
+        run_tick(&r, r.next_tick);
     fclose(in);
     if (out != stdout && fclose(out) != 0) {
         fprintf(stderr, "fusion_replay: writing %s: %s\n", argv[optind + 1], strerror(errno));
         return 1;
     }
     fprintf(stderr, "fusion_replay: %.0f ticks: GOOD %.0f s, SLOUCH %.0f s, AWAY %.0f s, "
-                    "UNKNOWN %.0f s", state_s[0] + state_s[1] + state_s[2] + state_s[3],
-            state_s[POSTURE_GOOD], state_s[POSTURE_SLOUCH], state_s[POSTURE_AWAY],
-            state_s[POSTURE_UNKNOWN]);
+                    "UNKNOWN %.0f s",
+            r.state_s[0] + r.state_s[1] + r.state_s[2] + r.state_s[3], r.state_s[POSTURE_GOOD],
+            r.state_s[POSTURE_SLOUCH], r.state_s[POSTURE_AWAY], r.state_s[POSTURE_UNKNOWN]);
     if (bad)
         fprintf(stderr, "; %ld bad lines skipped", bad);
     fprintf(stderr, "\n");

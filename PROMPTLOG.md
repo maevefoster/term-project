@@ -171,3 +171,15 @@ until those runs passed.
   a named setting; the angle thresholds are provisional until our Phase C measurements.
 - **Checked by us:** bench recordings A1 (still: gyro bias and noise) and A2 (hand-held tilts) on the Pi; the new code
   was not yet built or run on the Pi when this entry was written.
+
+## 14. Combining the IMU and camera (2026-12-07)
+
+- **Asked:** "work on combining the imu and camera". Both of us approved the plan and chose the open values together
+  (AskUserQuestion, both in the room): `fusion_rule` as a setting with default `and`; camera gate 3 s acquire / 10 s
+  lost; CVA 12 on / 8 off, camera-only the same with a 5 s dwell; `min_cva_confidence` left unset until session F1.
+- **Claude generated (at Maeve's request, fusion owner):** the `fusion_rule` setting (new choice-type setting in
+  `posture_params`), the OR branch in `fusion.c`, the hub camera gate (`src/hub/cam_gate.c`), the `SIGUSR2` hub
+  trace (`src/hub/hub_trace.c`, numbers only, 32 MiB cap), `posture_cue.py --trace`, `fusion_replay --trace
+  --sensors`, unit tests for each, and the DESIGN.md / posture.conf entries.
+- **Checked/changed:** written on a PC without a compiler; not yet built or tested on the Pi when this entry was
+  written. The cam-only comment in posture.conf was corrected to say the 12 deg margin did not carry over to mae1.

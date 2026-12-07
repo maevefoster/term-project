@@ -9,6 +9,7 @@
  *     slouch_on_deg  = 12      # trailing comments are allowed
  *     slouch_off_deg = unset   # "unset" or nothing after '=' leaves it unset
  *     imu_up_axis    = -y      # axis settings take +x -x +y -y +z -z
+ *     fusion_rule    = and     # choice settings take one of their words
  *
  * Every name must be one of posture_param_defs[] (a misspelled name is an
  * error, not silently ignored), each at most once, each value valid for
@@ -16,7 +17,8 @@
  * whole and the previous settings stay in force; the error names the line.
  *
  * Unset settings are NAN: posture_param_set(x) says whether one was given.
- * Axis settings are stored as +-1 (x), +-2 (y), +-3 (z).
+ * Axis settings are stored as +-1 (x), +-2 (y), +-3 (z); choice settings
+ * (fusion_rule = and | or) as 1, 2, ... in the order of their choices.
  *
  * Adding a setting: add a field to struct posture_params, then one row to
  * posture_param_defs[] in posture_params.c (name, field, kind, range, unit,
@@ -55,6 +57,12 @@ struct posture_params {
     double min_cva_confidence;    /* ignore CVA readings below this confidence */
     double slouch_dwell_s;        /* bad for this long before SLOUCH (design: 5 s) */
     double good_dwell_s;          /* good for this long before GOOD again */
+    double fusion_rule;           /* POSTURE_RULE_AND (M2) or _OR; unset: AND */
+
+    /* Camera gate (hub): when the camera counts for fusion and for the mode.
+     * Unset: no gate (the latest camera message decides, as before). */
+    double cam_acquire_s;         /* valid CVA this long in a row before the camera counts */
+    double cam_lost_s;            /* no valid CVA this long before it stops counting (M2: 10 s) */
 
     /* DEGRADED(imu-only): stricter values, camera unavailable. */
     double imu_only_slouch_on_deg;
@@ -76,8 +84,13 @@ struct posture_params {
 
 enum posture_param_kind {
     POSTURE_PARAM_NUMBER,
-    POSTURE_PARAM_AXIS, /* +x -x +y -y +z -z */
+    POSTURE_PARAM_AXIS,   /* +x -x +y -y +z -z */
+    POSTURE_PARAM_CHOICE, /* one word of `choices`, stored as 1, 2, ... */
 };
+
+/* fusion_rule values (POSTURE_PARAM_CHOICE "and|or"). */
+#define POSTURE_RULE_AND 1
+#define POSTURE_RULE_OR  2
 
 struct posture_param_def {
     const char *name;
@@ -86,6 +99,7 @@ struct posture_param_def {
     double min, max;  /* allowed range, inclusive (numbers only) */
     const char *unit;
     const char *help;
+    const char *choices; /* "and|or" for a choice setting, else NULL */
 };
 
 extern const struct posture_param_def posture_param_defs[];

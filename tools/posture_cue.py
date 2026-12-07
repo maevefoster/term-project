@@ -42,8 +42,18 @@ order, so the cues can't start before the recording does:
      build/filter_replay. The labels themselves are in FILE_sync.txt.
 It refuses to overwrite an existing recording.
 
+Fused session (--trace, both sensors, 2026-12-07): the service keeps
+running with the IMU and the camera live. The tool checks hub's status file
+(IMU ok, camera present, no trace running), sends hub SIGUSR2 to start its
+message trace (src/hub/hub_trace.h), runs the cues (stopping if the trace
+ends early, e.g. hub restarted), sends SIGUSR2 again, copies the trace to
+FILE and labels it into FILE_labeled.csv, ready for
+`build/fusion_replay --trace --sensors imu|cam|both`. No sudo needed: hub
+runs as the same user.
+
 Usage:
   python3 tools/posture_cue.py --record ~/bench/c3.csv [--record-label C3-subjectB]
+  python3 tools/posture_cue.py --trace ~/bench/f1.csv            fused session (both sensors)
   python3 tools/posture_cue.py --sidecar ~/bench/c2_sync.txt     cues only (recording run by hand)
   python3 tools/posture_cue.py ... --cam-labels ~/c3.txt          also label the camera file
   python3 tools/posture_cue.py --plan-only [--seed N]             print the plan and its length
@@ -57,6 +67,7 @@ import os
 import random
 import re
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -66,6 +77,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 IMU_PROC = os.path.join(REPO, "build", "imu_proc")
 SERVICE = "posture-supervisor"
+STATUS_FILE = "/run/posture/status"   # hub rewrites it every second
 START_TIMEOUT_S = 15.0      # imu_proc must deliver samples within this
 DATA_ROW = re.compile(r"^\d+,")
 
@@ -250,6 +262,88 @@ class Recorder:
             self.service_was_active = False
 
 
+def read_status(path):
+    """hub's status file (key=value lines) as a dict, or None if missing."""
+    try:
+        with open(path, errors="replace") as f:
+            return dict(line.rstrip("\n").split("=", 1) for line in f if "=" in line)
+    except OSError:
+        return None
+
+
+class HubTrace:
+    """--trace: the running service records every IMU_DATA and CAM_DATA hub
+    receives (src/hub/hub_trace.h), switched on and off with SIGUSR2. Both
+    sensors stay live; the trace is copied next to the labels at the end."""
+
+    def __init__(self, paths, status_path=STATUS_FILE, wait_s=5.0):
+        self.paths, self.status_path, self.wait_s = paths, status_path, wait_s
+        self.src, self.pid = None, None
+
+    def _wait_trace(self, want_on):
+        deadline = time.monotonic() + self.wait_s
+        while time.monotonic() < deadline:
+            st = read_status(self.status_path) or {}
+            tr = st.get("trace", "none")
+            if want_on and tr != "none":
+                return tr
+            if not want_on and tr != self.src:
+                return "none"
+            time.sleep(0.2)
+        return None
+
+    def start(self):
+        """Returns None once hub is tracing, else why not."""
+        st = read_status(self.status_path)
+        if st is None:
+            return f"hub is not running ({self.status_path} missing); start {SERVICE}"
+        if st.get("trace", "none") != "none":
+            return f"a trace is already running: {st['trace']} (send hub SIGUSR2 to stop it)"
+        if st.get("imu") != "ok":
+            return f"the IMU is not ok (imu={st.get('imu', '?')}); a fused session needs both sensors"
+        if st.get("cam") not in ("ok", "NO_MARKERS", "no_cva"):
+            return f"the camera is not present (cam={st.get('cam', '?')})"
+        try:
+            self.pid = int(st["hub_pid"])
+            os.kill(self.pid, signal.SIGUSR2)
+        except (KeyError, ValueError):
+            return "no hub_pid in the status file"
+        except PermissionError:
+            return "not allowed to signal hub: run as the service user"
+        except ProcessLookupError:
+            return "hub is not running"
+        self.src = self._wait_trace(True)
+        if not self.src:
+            return f"hub did not start a trace within {self.wait_s:.0f} s (see journalctl -u {SERVICE})"
+        return None
+
+    def check(self):
+        st = read_status(self.status_path)
+        if st is None:
+            return "hub stopped (status file gone); the trace ended"
+        if self.src and st.get("trace") != self.src:
+            return "the trace stopped (hub restarted, or the trace reached its size cap)"
+        return None
+
+    def stop(self):
+        """Stops the trace if it still runs and copies it to the session file.
+        Returns None, or why the copy is missing."""
+        if not self.src:
+            return "no trace was started"
+        st = read_status(self.status_path) or {}
+        if st.get("trace") == self.src:
+            try:
+                os.kill(int(st.get("hub_pid", self.pid)), signal.SIGUSR2)
+            except (ValueError, OSError):
+                pass
+            self._wait_trace(False)
+        try:
+            shutil.copyfile(self.src, self.paths["record"])
+        except OSError as e:
+            return f"could not copy {self.src}: {e.strerror}"
+        return None
+
+
 def add_labels(paths):
     """Runs tools/sync_labels.py: recording + sidecar -> labeled recording."""
     return subprocess.run([sys.executable, os.path.join(HERE, "sync_labels.py"),
@@ -423,6 +517,34 @@ def self_test():
         assert r.check() is None                             # running
         r.proc = FakeProc(1)
         assert "recording stopped" in r.check()              # exited early
+
+        # --trace pieces that don't signal anything: the status file checks,
+        # the running check, and the copy at the end.
+        stp = os.path.join(d, "status")
+        ht = HubTrace(session_paths(os.path.join(d, "f1.csv")), status_path=stp, wait_s=0.3)
+        assert "not running" in ht.start()                   # no status file
+        good = "hub_pid=1\nimu=ok\ncam=NO_MARKERS\ntrace=none\nnote=x=y\n"
+        for text, want in ((good.replace("trace=none", "trace=/x/t.csv"), "already running"),
+                           (good.replace("imu=ok", "imu=disconnected"), "IMU is not ok"),
+                           (good.replace("cam=NO_MARKERS", "cam=ABSENT"), "camera is not present")):
+            with open(stp, "w") as f:
+                f.write(text)
+            assert want in ht.start(), (want, ht.start())
+        st = read_status(stp)
+        assert st["imu"] == "ok" and st["cam"] == "ABSENT" and st["note"] == "x=y", st
+        src = os.path.join(d, "trace-1.csv")
+        with open(src, "w") as f:
+            f.write("t_ns,src,status,valid,value,motion_dps,confidence\n1,imu,OK,1,2.0,0.1,\n")
+        ht.src = src
+        with open(stp, "w") as f:
+            f.write(good.replace("trace=none", "trace=" + src))
+        assert ht.check() is None                            # still tracing
+        with open(stp, "w") as f:
+            f.write(good)
+        assert "trace stopped" in ht.check()                 # hub restarted
+        assert ht.stop() is None                             # trace already off: just copy
+        with open(os.path.join(d, "f1.csv")) as f:
+            assert f.read().endswith("1,imu,OK,1,2.0,0.1,\n")
     print("posture_cue: self-test passed")
     return 0
 
@@ -431,6 +553,8 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--record", help="run the whole session: record to this file (normal)")
     ap.add_argument("--record-label", help="label stored in the recording's header")
+    ap.add_argument("--trace", help="fused session: the running service traces both sensors "
+                                    "into this file (labels added)")
     ap.add_argument("--sidecar", help="cues only: label file for tools/sync_labels.py (appended)")
     ap.add_argument("--cam-labels", help="also append 'UTC LABEL name' lines here (camera file)")
     ap.add_argument("--hold", type=int, default=30)
@@ -450,12 +574,15 @@ def main(argv):
     if a.plan_only:
         print_plan(plan, seed)
         return 0
-    if bool(a.record) == bool(a.sidecar):
-        ap.error("give --record FILE (normal) or --sidecar FILE (cues only), not both")
+    if sum(bool(x) for x in (a.record, a.trace, a.sidecar)) != 1:
+        ap.error("give one of --record FILE (IMU only), --trace FILE (both sensors) "
+                 "or --sidecar FILE (cues only)")
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         ap.error("needs a terminal for the display and keys")
     if a.record:
         return session(a, plan, seed)
+    if a.trace:
+        return trace_session(a, plan, seed)
     print_plan(plan, seed)
     print(f"\nlabels go to {a.sidecar}" + (f" and {a.cam_labels}" if a.cam_labels else ""))
     print("Start the recording first. Press Enter to begin (the first cue is calibration).")
@@ -520,6 +647,60 @@ def session(a, plan, seed):
         return 1
     print(f"\nnext: build/filter_replay --config /etc/posture/posture.conf "
           f"{paths['labeled']} FILT.csv")
+    return rc
+
+
+def trace_session(a, plan, seed):
+    """--trace: fused session. The service keeps running with both sensors;
+    hub traces their messages while the cues run (see HubTrace)."""
+    paths = session_paths(os.path.expanduser(a.trace))
+    if os.path.exists(paths["record"]):
+        print(f"posture_cue: {paths['record']} exists; pick a new name (nothing was changed)",
+              file=sys.stderr)
+        return 2
+    print_plan(plan, seed)
+    print(f"\ntrace copied to {paths['record']}, labels {paths['sidecar']}, "
+          f"labeled copy {paths['labeled']}")
+    print("Both sensors stay live (the service keeps running). Sit in front of the camera with")
+    print("both tags in view. Press Enter to start; the first cue is the calibration hold.")
+    try:
+        input()
+    except (EOFError, KeyboardInterrupt):
+        return 1
+
+    tr = HubTrace(paths)
+    labeler = None
+    rc = 1
+    copy_problem = None
+    try:
+        problem = tr.start()
+        if problem:
+            print("posture_cue: " + problem, file=sys.stderr)
+            return 1
+        labeler = Labeler(paths["sidecar"], a.cam_labels, fresh=True)
+        rc = run(plan, labeler, not a.no_bell, check=tr.check,
+                 done_text="Stopping the trace ...")
+    except KeyboardInterrupt:
+        rc = 1
+    finally:
+        if labeler:
+            labeler.close()
+        copy_problem = tr.stop() if tr.src else None
+    if labeler is None or labeler.count == 0:
+        return 1
+    if copy_problem:
+        print(f"posture_cue: {copy_problem}; the labels are in {paths['sidecar']}", file=sys.stderr)
+        return 1
+    print(f"{labeler.count} labels; seed {seed}" + ("" if rc == 0 else "  (session stopped early)"))
+    if add_labels(paths) != 0:
+        print("posture_cue: labeling failed; the trace and labels are kept, rerun\n"
+              f"  python3 tools/sync_labels.py {paths['record']} {paths['sidecar']} {paths['labeled']}",
+              file=sys.stderr)
+        return 1
+    print("\nnext (each sensor alone, then fused):")
+    for s in ("imu", "cam", "both"):
+        print(f"  build/fusion_replay --config /etc/posture/posture.conf --trace --sensors {s} "
+              f"--calib-label \"GOOD upright\" {paths['labeled']} FUS-{s}.csv")
     return rc
 
 

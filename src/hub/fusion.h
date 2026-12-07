@@ -18,7 +18,8 @@
  *  3. AWAY (only if away_motion_dps and away_s are set): the camera reports
  *     no markers and the IMU showed motion >= away_motion_dps on away_s
  *     ticks since the markers went. AWAY ends when markers return.
- *  4. Rule. Both sensors usable: bad = pitch bad AND CVA bad (M2 design).
+ *  4. Rule. Both sensors usable: bad = pitch bad AND CVA bad (M2 design;
+ *     fusion_rule = or makes it pitch bad OR CVA bad, 2026-12-07).
  *     IMU only / camera only: that sensor alone, with the stricter
  *     imu_only_* / cam_only_* settings. Missing settings: UNKNOWN, naming
  *     the setting.

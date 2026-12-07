@@ -135,6 +135,31 @@ static void test_axes(void)
     expect_error("imu_up_axis = +y\nimu_forward_axis = -y\n", "must be different axes");
 }
 
+/* Choice settings: fusion_rule = and | or (any case), stored 1 / 2. */
+static void test_choice(void)
+{
+    struct posture_params p;
+    char err[POSTURE_ERR_MAX], text[16];
+
+    CHECK(parse("fusion_rule = and\n", &p, err) == 0 && p.fusion_rule == POSTURE_RULE_AND);
+    CHECK(parse("fusion_rule = OR\n", &p, err) == 0 && p.fusion_rule == POSTURE_RULE_OR);
+    for (size_t i = 0; i < posture_param_count; i++) {
+        if (strcmp(posture_param_defs[i].name, "fusion_rule") == 0) {
+            posture_param_text(i, p.fusion_rule, text, sizeof text);
+            CHECK(strcmp(text, "or") == 0);
+            posture_param_text(i, POSTURE_RULE_AND, text, sizeof text);
+            CHECK(strcmp(text, "and") == 0);
+        }
+    }
+    CHECK(parse("fusion_rule = unset\n", &p, err) == 0 && !posture_param_set(p.fusion_rule));
+    expect_error("fusion_rule = xor\n", "is not one of and|or");
+    expect_error("fusion_rule = an\n", "is not one of and|or");
+    expect_error("fusion_rule = 1\n", "is not one of and|or");
+    CHECK(parse("cam_acquire_s = 3\ncam_lost_s = 10\n", &p, err) == 0);
+    CHECK(p.cam_acquire_s == 3.0 && p.cam_lost_s == 10.0);
+    expect_error("cam_lost_s = 500\n", "outside");
+}
+
 static void test_format_and_diff(void)
 {
     struct posture_params a, b;
@@ -284,6 +309,7 @@ int main(void)
     test_good_file();
     test_errors();
     test_axes();
+    test_choice();
     test_format_and_diff();
     test_apply();
     test_apply_all();

@@ -187,6 +187,7 @@ void fusion_step(struct fusion_state *s, const struct fusion_input *in, struct f
     int imu_ok = in->imu_usable && in->pitch_valid;
     int cam_conf_ok = in->cam_usable &&
                       (!SET(p->min_cva_confidence) || in->cva_confidence >= p->min_cva_confidence);
+    int use_or = SET(p->fusion_rule) && (int)p->fusion_rule == POSTURE_RULE_OR;
     int cam_ok, bad;
 
     memset(out, 0, sizeof *out);
@@ -250,7 +251,10 @@ void fusion_step(struct fusion_state *s, const struct fusion_input *in, struct f
     if (cam_ok)
         update_flag(&s->cva_bad, out->cva_dev, con, coff);
     if (imu_ok && cam_ok)
-        bad = s->imu_bad && s->cva_bad;
+        /* fusion_rule: AND (M2, also when unset) needs both sensors bad;
+         * OR needs either (team decision 2026-12-07: a setting, so both can
+         * be scored on the same fused session before one is chosen). */
+        bad = use_or ? s->imu_bad || s->cva_bad : s->imu_bad && s->cva_bad;
     else if (imu_ok)
         bad = s->imu_bad;
     else
@@ -293,6 +297,10 @@ void fusion_step(struct fusion_state *s, const struct fusion_input *in, struct f
     if (s->state == POSTURE_UNKNOWN)
         snprintf(out->note, sizeof out->note, "%s: deciding (%s %d s)", out->rule,
                  bad ? "bad" : "good", bad ? s->bad_s : s->good_s);
+    else if (imu_ok && cam_ok)
+        snprintf(out->note, sizeof out->note, "both/%s pitch_dev=%+.1f cva_dev=%+.1f %s=%d s",
+                 use_or ? "or" : "and", out->pitch_dev, out->cva_dev, bad ? "bad" : "good",
+                 bad ? s->bad_s : s->good_s);
     else if (imu_ok)
         snprintf(out->note, sizeof out->note, "%s pitch_dev=%+.1f on=%g off=%g %s=%d s",
                  out->rule, out->pitch_dev, on, off, bad ? "bad" : "good",

@@ -40,9 +40,9 @@ IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c 
 REPLAY_SRC := tools/filter_replay.c src/imu_proc/imu_replay.c src/imu_proc/imu_filter.c \
               src/imu_proc/mpu6050.c src/common/posture_params.c
 HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/common/posture_params.c \
-              src/hub/fusion.c src/common/msg.c
+              src/hub/fusion.c src/hub/cam_gate.c src/hub/hub_trace.c src/common/msg.c
 FUSION_REPLAY_SRC := tools/fusion_replay.c src/hub/fusion.c src/common/posture_params.c \
-              src/hub/hub_state.c
+              src/hub/hub_state.c src/hub/cam_gate.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
               $(BUILD)/test_mpu6050 $(BUILD)/test_msg $(BUILD)/test_hub_state $(BUILD)/test_ipc \
@@ -50,7 +50,7 @@ TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_postu
               $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
               $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks \
               $(BUILD)/test_imu_replay $(BUILD)/test_posture_params $(BUILD)/test_imu_filter \
-              $(BUILD)/test_fusion
+              $(BUILD)/test_fusion $(BUILD)/test_cam_gate $(BUILD)/test_hub_trace
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
@@ -90,6 +90,12 @@ $(BUILD)/test_imu_filter: $(call obj,tests/test_imu_filter.c src/imu_proc/imu_fi
 $(BUILD)/test_fusion: $(call obj,tests/test_fusion.c src/hub/fusion.c src/hub/hub_state.c \
                      src/common/posture_params.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_cam_gate: $(call obj,tests/test_cam_gate.c src/hub/cam_gate.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_hub_trace: $(call obj,tests/test_hub_trace.c src/hub/hub_trace.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/test_imu_replay: $(call obj,tests/test_imu_replay.c src/imu_proc/imu_replay.c src/imu_proc/mpu6050.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
