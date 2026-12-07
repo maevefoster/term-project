@@ -245,6 +245,39 @@ Read each `*_good` row as false alarms (it should stay near 0%) and each `*_bad`
 should be high), at each margin and dwell. State the denominators: seconds of settled valid readings, one
 person, camera only.
 
+## Both devices at once, aligned in time (IMU for replay)
+
+Use this when the IMU works. Camera labels use wall-clock (UTC) time; `imu_proc --record` uses
+CLOCK_MONOTONIC. A second label file, written by `mark` with both clocks, lines them up
+(`tools/sync_labels.py`). Camera-only sessions need none of this.
+
+1. Stop the service (only one program may read the sensor): `sudo systemctl stop posture-supervisor`.
+2. Terminal A, camera recorder: unchanged (with the session's `F=`, for example `F=natural4`).
+3. Terminal B, IMU recording at 100 Hz, long enough for the whole timer (the Session 4 timer takes about
+   11 minutes; use 900 s):
+   ```bash
+   cd ~/Documents/GitHub/term-project && ./build/imu_proc --sched other --record rec/natural4.csv --record-secs 900
+   ```
+4. Terminal C, `mark` writing both files (replaces the camera-only `mark` for this session):
+   ```bash
+   F=natural4; mark() { t="$(date -u +%FT%T.%3NZ)"; read -r up _ < /proc/uptime
+                        echo "$t LABEL $*" >> ~/$F.txt; echo "$t $up LABEL $*" >> ~/${F}_sync.txt; }
+   ```
+   (`/proc/uptime` counts the same seconds as CLOCK_MONOTONIC on a Pi that never suspends.)
+5. Start the recorders (A and B), run the same timer as before in C, and stop both at `>>> DONE`.
+6. Copy the labels into the IMU recording (writes a new file, never changes the original):
+   ```bash
+   python3 tools/sync_labels.py rec/natural4.csv ~/natural4_sync.txt rec/natural4_labeled.csv
+   ```
+   Then `python3 tools/imu_segments.py rec/natural4_labeled.csv` gives the raw readings per hold, and
+   `build/filter_replay` / `tools/posture_eval.py` give the pitch per hold (labeled replay, see
+   DESIGN.md, Posture workbench). The hold names match the camera file, so the same hold can be
+   compared sensor against sensor.
+
+Check that the labels fell inside the recording: the tool prints any it left out. A tap on the sensor
+right after `mark sync` shows as a spike in `|a|` if a timing check is ever wanted; use `--shift`
+only with that kind of evidence.
+
 ## What these feed
 
 1. Pick the strict margin: the smallest drop that keeps natural-activity false alarms acceptable while still

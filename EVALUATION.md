@@ -547,3 +547,13 @@ are: `drink_bad` is caught for only 12 to 30 % of its seconds (the camera reads 
 for about 94 % of their seconds at 12 deg and N >= 5 (a diagnostic split made after seeing the data, not a result).
 A longer dwell does not remove the `drink_good` alarms (26 to 30 % at N >= 10): that hold has a sustained
 forward head. Not run: the same margins on the natural3 recording.
+
+### Note on the mae1 drink holds (added after the analysis)
+
+Maeve reports that in the `drink_good` and `drink_bad` holds she leaned back to take the drink. That is a second
+explanation for the `drink_bad` hold that read almost upright to the camera (leaning back does not lower the
+CVA), besides the trunk-slump hypothesis above, and it means these holds did not test what their labels say.
+The numbers above are left as measured; they are not removed or re-scored. Whether to keep the drink activity,
+and with what instruction (for example "bring the cup to you, do not lean back"), is a team decision to make
+before the next recording; a changed protocol must be reported as a changed protocol, with the mae1 figures
+kept alongside.
