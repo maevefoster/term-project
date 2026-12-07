@@ -104,6 +104,30 @@ static void test_movement_delays_bias(void)
     CHECK(f.bias_ready && f.valid);
 }
 
+/* A person sitting "still" sways by a few deg/s (B1, C3). The start-up bias
+ * accepts that (within 6 deg/s), so the pitch appears in about 2 s; the
+ * later refresh keeps the strict 3 deg/s and does not take sway as still. */
+static void test_seated_sway_start(void)
+{
+    struct imu_filter_cfg c = cfg_with("");
+    struct imu_filter f;
+
+    imu_filter_init(&f, &c);
+    for (int i = 0; i < 250; i++) { /* 2.5 s, gyro y swinging -2 +- 2.5 deg/s */
+        struct mpu_reading r = at(0, 1, 1.0, i % 2 ? -4.5 : 0.5, 0.5);
+
+        imu_filter_update(&f, &r, i ? DT : 0.0);
+    }
+    CHECK(f.bias_ready && f.valid);
+    CHECK(NEAR(f.bias[1], -2.0, 0.05)); /* the mean of the sway */
+    for (int i = 0; i < 2500; i++) {    /* 25 s more of the same sway */
+        struct mpu_reading r = at(0, 1, 1.0, i % 2 ? -4.5 : 0.5, 0.5);
+
+        imu_filter_update(&f, &r, DT);
+    }
+    CHECK(f.bias_updates == 0);         /* 5 deg/s apart: not still enough to refresh */
+}
+
 static void test_axes_unset(void)
 {
     struct posture_params p;
@@ -290,6 +314,7 @@ int main(void)
 {
     test_bias_and_still();
     test_movement_delays_bias();
+    test_seated_sway_start();
     test_axes_unset();
     test_static_tilt();
     test_follows_rotation();

@@ -83,13 +83,14 @@ static void win_start(struct still_window *w, const double g[3], double norm, do
     w->tilt_start = tilt;
 }
 
-/* Still = no gyro axis and not |a| moved noticeably since the window began.
- * Compared with the first sample, not with zero, so it works before the
- * bias is known. */
-static int win_still(const struct still_window *w, const double g[3], double norm)
+/* Still = no gyro axis (by more than gyro_dps) and not |a| moved noticeably
+ * since the window began. Compared with the first sample, not with zero, so
+ * it works before the bias is known. */
+static int win_still(const struct still_window *w, const double g[3], double norm,
+                     double gyro_dps)
 {
     for (int i = 0; i < 3; i++)
-        if (fabs(g[i] - w->ref_g[i]) > FILTER_STILL_GYRO_DPS)
+        if (fabs(g[i] - w->ref_g[i]) > gyro_dps)
             return 0;
     return fabs(norm - w->ref_norm) <= FILTER_STILL_ACCEL_G;
 }
@@ -108,8 +109,11 @@ static void track_bias(struct imu_filter *f, const double g[3], double norm, dou
                        double dt_s, int restart)
 {
     struct still_window *w = &f->win;
+    /* Start-up: loose, so a seated person gets a pitch within seconds.
+     * Refresh: strict, since it replaces a bias that already works. */
+    double gyro_dps = f->bias_ready ? FILTER_STILL_GYRO_DPS : FILTER_START_STILL_GYRO_DPS;
 
-    if (restart || !w->active || !win_still(w, g, norm)) {
+    if (restart || !w->active || !win_still(w, g, norm, gyro_dps)) {
         win_start(w, g, norm, tilt);
         return;
     }

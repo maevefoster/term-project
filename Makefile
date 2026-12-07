@@ -70,7 +70,7 @@ all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc $(BUIL
 # Posture workbench (also builds on WSL; no hardware):
 #   build/filter_replay [--config C.conf] REC.csv [OUT.csv]
 #                                           runs imu_filter.c over an imu_proc --record recording
-#   build/fusion_replay --config C.conf [--set name=value] FILTERED.csv [OUT.csv]
+#   build/fusion_replay --config C.conf [--set name=value] [--calib-label "GOOD upright"] FILTERED.csv [OUT.csv]
 #                                           runs fusion.c over filter_replay's output at 1 Hz
 replay: $(BUILD)/filter_replay $(BUILD)/fusion_replay
 

@@ -15,6 +15,13 @@
  * Calibration runs at the start of the recording, as it would live, so
  * sessions should begin sitting upright.
  *
+ * --calib-label TEXT holds calibration off until a sample's label starts
+ * with TEXT (case ignored), e.g. --calib-label "GOOD upright": the replay
+ * then calibrates during the first such hold, the way a person presses c
+ * while sitting upright, and never on a slouch at the start (C3, 2026-12-07:
+ * the pitch only became valid during the second hold, a phone hold, and the
+ * replay took that as the baseline). Until then the state is UNKNOWN.
+ *
  * --set overrides one setting (repeatable), so values can be compared on
  * the same recording without editing the file, e.g.
  *   for v in 8 10 12; do fusion_replay --config c.conf --set imu_only_slouch_on_deg=$v in.csv out_$v.csv; done
@@ -29,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "fusion.h"
 #include "hub_state.h"
@@ -94,9 +102,17 @@ static void clean(char *s)
             *s = ';';
 }
 
+/* --calib-label: may this tick's sample be used for calibration? */
+static int calib_allowed(const char *calib_label, const struct sample *last, int have_last)
+{
+    if (!calib_label)
+        return 1;
+    return have_last && strncasecmp(last->label, calib_label, strlen(calib_label)) == 0;
+}
+
 static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_params *params,
                      double tick_s, const struct sample *last, int have_last, double motion,
-                     double *state_s)
+                     double *state_s, const char *calib_label)
 {
     struct fusion_input in;
     struct fusion_output o;
@@ -112,6 +128,10 @@ static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_pa
         in.pitch_deg = (float)last->pitch_deg;
         in.motion_dps = (float)motion;
     }
+    /* Not calibrated yet and not in the calibration hold: no pitch for the
+     * calibration step, which then waits (and its hold restarts). */
+    if (!fs->calibrated && !calib_allowed(calib_label, last, have_last))
+        in.pitch_valid = 0;
     in.params = params;
     in.params_version = 1;
     fusion_step(fs, &in, &o);
@@ -137,7 +157,8 @@ static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_pa
 
 static void usage(const char *argv0)
 {
-    fprintf(stderr, "usage: %s --config FILE [--set name=value ...] FILTERED.csv [OUT.csv]\n",
+    fprintf(stderr, "usage: %s --config FILE [--set name=value ...] [--calib-label TEXT] "
+                    "FILTERED.csv [OUT.csv]\n",
             argv0);
 }
 
@@ -146,10 +167,11 @@ int main(int argc, char **argv)
     static const struct option opts[] = {
         { "config", required_argument, NULL, 'c' },
         { "set", required_argument, NULL, 's' },
+        { "calib-label", required_argument, NULL, 'l' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
-    const char *config = NULL, *sets[MAX_SETS];
+    const char *config = NULL, *sets[MAX_SETS], *calib_label = NULL;
     struct posture_params params;
     struct fusion_state fs;
     struct sample cur, last = { 0 };
@@ -159,7 +181,7 @@ int main(int argc, char **argv)
     long bad = 0;
     FILE *in, *out = stdout;
 
-    while ((opt = getopt_long(argc, argv, "c:s:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:s:l:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             config = optarg;
@@ -170,6 +192,9 @@ int main(int argc, char **argv)
                 return 2;
             }
             sets[nsets++] = optarg;
+            break;
+        case 'l':
+            calib_label = optarg;
             break;
         case 'h':
             usage(argv[0]);
@@ -206,6 +231,8 @@ int main(int argc, char **argv)
     fprintf(out, "# REPLAY of %s through src/hub/fusion.c, config %s", argv[optind], config);
     for (int i = 0; i < nsets; i++)
         fprintf(out, " --set %s", sets[i]);
+    if (calib_label)
+        fprintf(out, " --calib-label \"%s\"", calib_label);
     fprintf(out, " (DEGRADED(imu-only), not a live run)\n");
     {
         size_t next = 0;
@@ -229,7 +256,7 @@ int main(int argc, char **argv)
         }
         /* Ticks that fall before this sample see the previous one. */
         while (cur.t_s > next_tick) {
-            run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s);
+            run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s, calib_label);
             motion = 0.0;
             next_tick += 1.0;
         }
@@ -239,7 +266,7 @@ int main(int argc, char **argv)
             motion = cur.motion_dps;
     }
     if (have_last && last.t_s >= next_tick - 1e-9)
-        run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s);
+        run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s, calib_label);
     fclose(in);
     if (out != stdout && fclose(out) != 0) {
         fprintf(stderr, "fusion_replay: writing %s: %s\n", argv[optind + 1], strerror(errno));

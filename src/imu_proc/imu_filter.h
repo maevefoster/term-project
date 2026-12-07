@@ -48,6 +48,12 @@
 /* Fixed limits (change here if testing shows they are wrong). */
 #define FILTER_GAP_S              0.1  /* a longer gap restarts pitch from the accelerometer */
 #define FILTER_STILL_GYRO_DPS     3.0  /* still: every gyro axis within this of the reference */
+/* Looser stillness for the start-up bias only (2026-12-07). A person sitting
+ * "still" moves the gyro by 2-4 deg/s (B1), so at 3 deg/s the first bias took
+ * 25-43 s (B1, C3) and the pitch stayed blank. A rough start-up bias only
+ * shifts the pitch by a constant (error r gives r*tau degrees), which
+ * calibration removes; the 20 s refresh then uses the strict 3 deg/s. */
+#define FILTER_START_STILL_GYRO_DPS 6.0
 #define FILTER_STILL_ACCEL_G      0.05 /* still: |a| within this of the reference */
 #define FILTER_REBIAS_S           20.0 /* still stretch that refreshes the bias */
 #define FILTER_REBIAS_MAX_TILT    1.0  /* deg; more net tilt than this: not really still */
