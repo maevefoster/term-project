@@ -113,7 +113,7 @@ These are listed so the final `DESIGN.md` can record what M2 got wrong (the hand
 1. The "IMU unplugged" row says `imu_proc` "restarts". The diagram and the E justification say a child that reports ABSENT stays up and is not restarted.
 2. The diagram names the camera's no-marker status `NO_USER`; the failure table calls it "no markers". Pick one name.
 3. Dwell time N, hysteresis length, posture angle thresholds and the HSV color ranges have no numeric values yet.
-4. The Storage section does not give rates, file format, retention or log size cap. The M3 section below defines the log format; retention and size cap are still open.
+4. The Storage section does not give rates, file format, retention or log size cap. The M3 section below defines the log format. Retention and size cap (team decision 2026-12-07): 64 MiB per file plus one rotated copy, 128 MiB at most. The first cap, 5 MiB, was a placeholder chosen before any data; the overnight run measured about 160 KB/h (almost all per-minute `CAM_SUMMARY`/`IMU_SUMMARY` records), about 8 MB per 48 h, so 5 MiB plus one copy would have dropped the first day of soak evidence. 64 MiB keeps the whole soak in one file with about 8x margin and is 0.1 % of the 117 GB card.
 5. "Within 5 seconds of posture check" does not say which timestamps start and stop the measurement.
 6. Marker colors (decided 2026-11-12, ranges set 2026-11-19): the neck (C7) marker is PURPLE instead of blue. Pink was measured first and its dark pixels read as hue about 357-3, which overlaps skin and red. Ranges in `posture_cfg_default()` were tuned live with `make camdebug` on our sticky notes: EAR (green) hue 90-172, S >= 0.50, V >= 0.25; C7 (purple) hue 250-310, S >= 0.38, V >= 0.40. Evidence: green clicks read hue 156-171 (S 0.86-1.00, V 0.56-0.66); purple clicks read hue 253-303 (S 0.27-0.51, V 0.37-0.88) depending on angle and light. Lowering brightness minimums to 0.15-0.18 flooded the picture with noise pixels, so the purple brightness minimum is raised to 0.40. Still open: `max_sigma_px` stays 12 (14 not yet tested), preferred note size is about 200-300 matched pixels, and the ranges must be re-measured if notes or lighting change.
 7. Marker design (decided 2026-11-19): both tags are PURPLE, so the green ear range in item 6 no longer applies. The detector (`posture_detect.c`, written by the team) finds connected clusters of purple pixels, keeps those that look like a sticker, accepts a frame only when exactly two remain, and calls the upper one the ear tag and the lower one the neck tag. Pending team confirmation: (a) the exactly-two rule means a third sticker-sized purple object rejects the frame (the alternative is to keep the two largest clusters); (b) RESOLVED 2026-11-19 from live runs: the defaults are now the tuned range (hue 250-310, S >= 0.38, V >= 0.40) with min_pixels = 30 and max_sigma_px = 12 (the submitted looser values were hue 250-320, S >= 0.30, V >= 0.25, min_pixels 12; with them the live runs showed 9-37 clusters per frame, 6 of 30 frames with three good clusters, and a 25-pixel fragment accepted as a tag, while the tuned range showed 2-9 clusters). With tags of about 100-150 pixels, 80-90 percent of seconds with both tags in view gave OK; max_sigma_px = 14 made no visible difference at that tag size; (c) a 2-pixel-wide gap inside a tag splits it into several clusters and rejects the frame, so real sticky notes must be checked with `make camdebug` (watch `clusters` against `good`). `cam_debug` now shows purple pixels, clusters, good clusters and the reject reason; its tuning options are `--hue`, `--smin`, `--vmin`, `--max-sigma`, `--min-pixels`, `--min-fill`, `--max-aspect`, `--min-sep` and `--min-dy`.
@@ -156,7 +156,7 @@ One record per line:
 ### Open decisions (placeholders, team to confirm)
 | Item | Placeholder | Where |
 |---|---|---|
-| Log size cap | 5 MiB, plus one rotated copy `posture.log.1` (about 10 MiB worst case) | `APPLOG_CAP` in `src/common/applog.h` |
+| Log size cap | 64 MiB, plus one rotated copy `posture.log.1` (128 MiB worst case; was 5 MiB until 2026-12-07, see item 4 above) | `APPLOG_CAP` in `src/common/applog.h` |
 | Summary interval | 10 s (per-frame lines would be about 430k/day) | `CAM_SUMMARY_S` in `src/cam_proc/main.c` |
 | Whether one rotated `.1` copy fits "single log file" | allowed | `applog.c` `rotate()` |
 | Disk-space (<10%) and thermal checks | not in cam_proc; belong to hub | — |
@@ -195,7 +195,7 @@ Sent to hub as EVENTs and written by hub in the M3 log format above (see Step 1)
 | Summary interval | 10 s | `IMU_SUMMARY_S` in `src/imu_proc/main.c` |
 | Retry backoff | 1, 2, 4, 5 s | `retry_delay_s` in `src/imu_proc/main.c` |
 | DLPF and sample-rate divider | left unset | `src/imu_proc/mpu6050.c` |
-| Log size cap | 5 MiB plus one rotated copy, shared with the camera log | `APPLOG_CAP` in `src/common/applog.h` |
+| Log size cap | 64 MiB plus one rotated copy, the same hub log as the camera's | `APPLOG_CAP` in `src/common/applog.h` |
 
 ## Step 1: IPC and a minimal hub
 
@@ -298,6 +298,21 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - **Resource analysis (team decision):** per process, mean RSS over the 10 minutes after a 10-minute warm-up vs the mean over the last 10 minutes; target under 5 % growth when that span is at least 2 hours. Restarts (pid changes) are counted, and growth then uses the latest pid only. Temperature target: peak under 80 °C. CPU % is mean and max (100 % = one core).
 - Nothing physical is tested: unplugging, posture sessions and camera runs need people. While the camera is unplugged the report says so (camera devices are listed at the start).
 
+### Soak runner (`make soak`, rehearsal `make soakcheck`; plan approved 2026-12-07)
+`tools/soak.sh` runs as root under systemd-run (`make soak`, 48 h, detached) or in the foreground (`make soakcheck`, 20 min, a rehearsal that is never soak evidence). It watches the installed service; it doesn't change the product.
+1. **setup:** as for the overnight run (build and `make test` as the user, install, restart), and records whether the service is enabled at boot.
+2. **live sensors:** the soak window starts only once hub's status file shows `imu=ok` and a camera present (`ok`, `NO_MARKERS` or `no_cva`) within 90 s; otherwise the run stops (live sensors only, CLAUDE.md section 5).
+3. **watch:** `tools/resmon.py` every minute for the whole window; an hourly progress line in the runner's journal.
+4. **injected faults:** at minutes 120, 1440 and 2400 (hours 2, 24, 40; `FAULT_MIN`), one `kill -9` each of imu_proc, cam_proc and hub (`tools/kill_trials.py --trials 1`). soakcheck: one round at minute 2.
+5. **unplugs (by hand):** each sensor once for 10 minutes, at any time; `python3 tools/soak_report.py --mark "imu unplug"` (and `imu replug`, `cam unplug`, `cam replug`) records the physical moments on CLOCK_MONOTONIC in `bench/soak-marks.txt`.
+6. **report:** `bench/soak-<date>/soak-summary.md` from `tools/soak_report.py`, plus the kill-trial and resource analyses, the log excerpt and the journal. Exit status 0 only when every check is met.
+
+Check definitions (`tools/soak_report.py`):
+- **Process death:** every `SUP_CHILD_EXIT` in the window is injected (its pid was killed by the runner), a service stop, a watchdog kill, or unexpected. It is **unhandled** if no `SUP_CHILD_START` for that child follows within 60 s (the backoff caps at 30 s). The supervisor itself dying shows as `SUP_START` in the window or a systemd restart (`NRestarts`). Target: no unhandled death and no supervisor restart.
+- **Injected faults:** at least one; every killed pid must appear as an exit.
+- **Unplug:** each `*_ABSENT` until its `*_RECONNECTED`. DEGRADED = the first `HUB_MODE` reporting that source missing, or "already" when hub was not `OK` before; within 5 s of the unplug mark (or of the ABSENT record, without a mark). Recovery = the first `HUB_MODE` showing the source back after the reconnect (or the reconnect itself when the mode does not change, e.g. camera back with no markers); within 10 s of the replug mark (or of the RECONNECTED record, which leaves out the detection delay). Any `SUP_RESTART` of that child while absent is a restart storm. The full soak requires one reconnected unplug of at least 10 minutes per sensor.
+- **Hourly records:** `HEALTH` per process about once per hour of the window (each restart starts that process's hour again); hub's peak temperature under 80 °C and no `THERMAL_WARN`; `log_failures=0`. `throttled`, disk free, `DISK_WARN`, `LOG_ROTATED` and `LOG_TORN_REPAIRED` are reported.
+
 ## Step 3: SCHED_FIFO sampler and the jitter benchmark (mechanism C)
 
 ### Threads in imu_proc
@@ -333,7 +348,7 @@ From the M2 failure table and storage section; buzzer alerts are not part of thi
 - `statvfs` on the folder holding the log (`/var/lib/posture` under the service): free % and free MB available to unprivileged users.
 - **Below 10 % free** (M2): hub deletes **only its own rotated log** (`posture.log.1`), logs `DISK_WARN dir= free_pct= free_mb= warn_pct= deleted=posture.log.1|none summaries=suspended`, and **suspends the optional summaries**: it stops writing `HUB_SUMMARY`, `IMU_SUMMARY` and `CAM_SUMMARY` (counted as `suppressed_1h`). Everything else is still written: `HEALTH`, mode changes, ABSENT/reconnect events, supervisor events, warnings. While still below 10 %, each check warns again.
 - **Back at 15 % or more** (team decision; the gap stops it flipping): `DISK_OK ... summaries=resumed`.
-- With the log capped at 5 MiB plus one rotated copy, hub's own files cannot fill the disk; if the disk is full, something else filled it, and hub warns but never deletes other files (team decision).
+- With the log capped at 64 MiB plus one rotated copy, hub's own files cannot fill the disk; if the disk is full, something else filled it, and hub warns but never deletes other files (team decision).
 
 ### Temperature (at start-up and hourly)
 - `/sys/class/thermal/thermal_zone0/temp`, and the firmware's throttle flags from `/sys/devices/platform/soc/soc:firmware/get_throttled` when readable.

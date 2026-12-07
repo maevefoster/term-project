@@ -12,6 +12,8 @@
 #   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
 #   make killtrials      mechanism E kill trials on the Pi (service running; KILL_TRIALS=1 for a quick check)
 #   make overnight       unattended kill trials + jitter benchmark + resources (Pi, ~6 h)
+#   make soak            48-hour soak on live sensors, detached (Pi; tools/soak.sh)
+#   make soakcheck       20-minute rehearsal of the soak, foreground (Pi; not soak evidence)
 #   make deploy PI=pi@<host>
 #   sudo make install    copy built binaries to $(LIBDIR) and install the systemd unit (Pi)
 #   sudo make uninstall  stop/disable the service, remove unit and binaries (keeps logs)
@@ -59,7 +61,7 @@ BINS         := supervisor hub imu_proc cam_proc
 
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
-.PHONY: all test test-signed-lean asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
+.PHONY: all test test-signed-lean asan memcheck memcheck-cam camdebug boundarycheck deploy soak soakcheck jitterbench clean \
         install uninstall killtrials overnight replay
 
 all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc $(BUILD)/filter_replay \
@@ -163,6 +165,7 @@ test: $(TESTS)
 	@echo "== tools/imu_segments.py --self-test"; python3 tools/imu_segments.py --self-test
 	@echo "== tools/posture_watch.py --self-test"; python3 tools/posture_watch.py --self-test
 	@echo "== tools/posture_cue.py --self-test"; python3 tools/posture_cue.py --self-test
+	@echo "== tools/soak_report.py --self-test"; python3 tools/soak_report.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
@@ -277,8 +280,28 @@ overnight:
 	@echo "overnight: started as unit posture-overnight; follow with: journalctl -u posture-overnight -f"
 	@echo "overnight: results will be in $(CURDIR)/bench/overnight-<date>/overnight-summary.md"
 
+# 48-hour soak on live sensors (tools/soak.sh): setup, live-sensor check,
+# resources every minute, kill -9 rounds at FAULT_MIN minutes, then
+# bench/soak-<date>/soak-summary.md. Detached like `overnight`. Unplug each
+# sensor for 10 min during it and mark the moments with
+#   python3 tools/soak_report.py --mark "imu unplug"   (imu replug, cam unplug, cam replug)
+SOAK_MIN  ?= 2880
+FAULT_MIN ?= 120 1440 2400
+soak:
+	sudo systemd-run --unit=posture-soak --collect \
+		--setenv=REPO=$(CURDIR) --setenv=RUN_USER=$$(id -un) --setenv=MODE=soak \
+		--setenv=SOAK_MIN=$(SOAK_MIN) "--setenv=FAULT_MIN=$(FAULT_MIN)" \
+		/bin/bash $(CURDIR)/tools/soak.sh
+	@echo "soak: started as unit posture-soak; follow with: journalctl -u posture-soak -f"
+	@echo "soak: stop early with: sudo systemctl stop posture-soak (the report is still written)"
+	@echo "soak: results will be in $(CURDIR)/bench/soak-<date>/soak-summary.md"
+
+# Short rehearsal of the soak (about 20 min, foreground): the same steps with
+# one kill round at minute 2 and no unplug requirement. Exit status 0 when every
+# check is met. A rehearsal only, never evidence for the 48-hour soak.
 soakcheck:
-	@echo "$@: not implemented in M3"; exit 1
+	sudo env REPO=$(CURDIR) RUN_USER=$$(id -un) MODE=check SOAK_MIN=20 FAULT_MIN=2 \
+		/bin/bash $(CURDIR)/tools/soak.sh
 
 clean:
 	rm -rf build build-asan

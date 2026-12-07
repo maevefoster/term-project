@@ -21,9 +21,12 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-/* Placeholder cap until the team decides retention (CLAUDE.md section 8). */
+/* Size cap per log file (team decision 2026-12-07, DESIGN.md "Log retention"):
+ * 64 MiB, plus one rotated copy, so at most 128 MiB on disk. Measured rate
+ * about 160 KB/h (overnight run), so 48 h is about 8 MB and the soak never
+ * rotates; in normal use the two files hold several weeks of history. */
 #ifndef APPLOG_CAP
-#define APPLOG_CAP (5 * 1024 * 1024)
+#define APPLOG_CAP (64 * 1024 * 1024)
 #endif
 
 #define APPLOG_LINE_MAX 512 /* bytes per record, including '\n' */
