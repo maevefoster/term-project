@@ -420,3 +420,64 @@ over the last 10 minutes against the mean over minutes 10-20.
 
 **Not covered by this run:** the 10-minute unplug test, the loaded jitter runs with the camera running, posture
 accuracy, alert latency, and the 48-hour soak.
+
+## Posture margin and dwell: labeled GOOD/BAD activities, camera only (session natural3, live, one person)
+
+**Live camera, scripted, one person (Tiffany), camera only: no IMU, no fusion, not replay.** Not the fused
+accuracy evaluation (target: fused false-positive rate < 5 %, detection >= 85 %, better than either sensor
+alone); it is the camera half of that comparison and the evidence for the camera deviation threshold.
+Recorded with `cam_debug` and the Session 4 timer (`docs/RECORDING.md`); the recording `~/natural3.txt` stays on
+the Pi (numbers only, no frames). Analysis: `tools/posture_summary.py` (commit 481ea31).
+
+**Protocol.** Two sit-tall holds (start, halfway), then 16 holds of 30 s: typing, reading, drinking and using a
+phone, each done twice sitting tall (GOOD) and twice leaning in or slumping (BAD), in shuffled order, plus a final
+sit-tall hold. Hold labels are the intended posture, set by the person, not judged afterwards.
+
+**Definitions (all measured per second of camera reading).**
+- *Settled valid reading:* a reading with `OK CVA` taken at least 5 s after a hold started (`--skip 5`), within 36 s
+  of the hold label (`--max-hold 36`). Seconds with no valid CVA are not counted in any denominator.
+- *Baseline:* mean of the settled readings of `tall_start` and `tall_mid` pooled (28 readings) = **87.0 deg**.
+  Margin M: a reading is "beyond" when its CVA is more than M deg below the baseline.
+- *Dwell run:* at least N consecutive one-second readings beyond M; a run survives up to 2 lost readings in a row
+  (`--gap 2`); the share is the fraction of valid readings that sit inside such runs.
+- *Pooled GOOD* = reading/typing/drink/phone `_good` holds (157 settled valid seconds); *pooled BAD* = the same
+  four `_bad` holds (168 seconds).
+
+**Per-second share beyond the margin (no dwell).**
+
+| Pooled | 3 deg | 5 deg | 8 deg | 10 deg | **12 deg** | 15 deg | 20 deg |
+|---|---|---|---|---|---|---|---|
+| GOOD (157 s) | 30 % | 22 % | 17 % | 5 % | **3 %** | 3 % | 2 % |
+| BAD (168 s) | 100 % | 99 % | 99 % | 96 % | **96 %** | 87 % | 74 % |
+
+**With the chosen margin, 12 deg (team decision, 2026-12-06), share of seconds inside a run of N or more.**
+
+| Pooled / label | N >= 3 | N >= 5 | N >= 10 |
+|---|---|---|---|
+| **GOOD, all four** | **0 %** | **0 %** | **0 %** |
+| **BAD, all four** | **96 %** | **95 %** | **83 %** |
+| typing_bad (43 s) | 95 % | 91 % | 79 % |
+| reading_bad (41 s) | 100 % | 100 % | 100 % |
+| phone_bad (43 s) | 100 % | 100 % | 100 % |
+| drink_bad (41 s) | 88 % | 88 % | 51 % |
+| reading_good, typing_good, drink_good, phone_good | 0 % | 0 % | 0 % |
+| tall_start, tall_mid | 0 % | 0 % | 0 % |
+
+With a 5 s dwell (the design's 5 s hysteresis): no GOOD second was flagged and 95 % of BAD seconds were. A 10 s
+dwell drops BAD detection to 83 %, below the 85 % target, and would also leave less of the 5 s alert-latency
+allowance. Without a dwell, `drink_good` (the one GOOD activity that pulls the head forward, hold means 9 to 12
+deg below baseline) is flagged for 62 % of seconds at 8 deg, 14 % at 10 deg and 5 % at 12 deg; the dwell removes the
+rest.
+
+**Limits.** One person, one session, one camera placement (about 2 ft, lens at neck level). Postures were chosen
+deliberately and are far apart: BAD holds averaged 21 to 26 deg below baseline and GOOD holds 0 to 10 deg, so the
+in-between region, where subconscious slouching spends time, is hardly covered. The margin was chosen from the same
+data it is scored on (no held-out data). The camera lost the tags more when the phone or cup covered them
+(valid 61 to 71 % in `drink_good` and `phone_good`); those seconds are not counted, so the camera alone would be
+silent there. A few single readings at 24 to 28 deg (false clusters) appear in the per-hold ranges; the dwell hides
+them. The `tall_end` hold runs 31 s against a 20 s timer, so about 11 s were recorded after the timer ended and 21 %
+of its readings are beyond the margin (not used for the baseline).
+
+**Not done:** a second person (planned with Maeve, camera only), a second lighting condition, IMU and fused results,
+`cva_off_deg` ("good again" angle) and the camera-only DEGRADED values, the 5 s alert-latency measurement with the
+real buzzer path.
