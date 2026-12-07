@@ -503,3 +503,145 @@ about 16.5°.
 
 **Not covered:** a second session or subject, the camera and fused confusion matrices, AWAY (off), and
 natural-work false positives (Phase D).
+
+## Posture margin and dwell: labeled GOOD/BAD activities, camera only (session natural3, live, one person)
+
+**Live camera, scripted, one person (Tiffany), camera only: no IMU, no fusion, not replay.** Not the fused
+accuracy evaluation (target: fused false-positive rate < 5 %, detection >= 85 %, better than either sensor
+alone); it is the camera half of that comparison and the evidence for the camera deviation threshold.
+Recorded with `cam_debug` and the Session 4 timer (`docs/RECORDING.md`); the recording `~/natural3.txt` stays on
+the Pi (numbers only, no frames). Analysis: `tools/posture_summary.py` (commit 481ea31).
+
+**Protocol.** Two sit-tall holds (start, halfway), then 16 holds of 30 s: typing, reading, drinking and using a
+phone, each done twice sitting tall (GOOD) and twice leaning in or slumping (BAD), in shuffled order, plus a final
+sit-tall hold. Hold labels are the intended posture, set by the person, not judged afterwards.
+
+**Definitions (all measured per second of camera reading).**
+- *Settled valid reading:* a reading with `OK CVA` taken at least 5 s after a hold started (`--skip 5`), within 36 s
+  of the hold label (`--max-hold 36`). Seconds with no valid CVA are not counted in any denominator.
+- *Baseline:* mean of the settled readings of `tall_start` and `tall_mid` pooled (28 readings) = **87.0 deg**.
+  Margin M: a reading is "beyond" when its CVA is more than M deg below the baseline.
+- *Dwell run:* at least N consecutive one-second readings beyond M; a run survives up to 2 lost readings in a row
+  (`--gap 2`); the share is the fraction of valid readings that sit inside such runs.
+- *Pooled GOOD* = reading/typing/drink/phone `_good` holds (157 settled valid seconds); *pooled BAD* = the same
+  four `_bad` holds (168 seconds).
+
+**Per-second share beyond the margin (no dwell).**
+
+| Pooled | 3 deg | 5 deg | 8 deg | 10 deg | **12 deg** | 15 deg | 20 deg |
+|---|---|---|---|---|---|---|---|
+| GOOD (157 s) | 30 % | 22 % | 17 % | 5 % | **3 %** | 3 % | 2 % |
+| BAD (168 s) | 100 % | 99 % | 99 % | 96 % | **96 %** | 87 % | 74 % |
+
+**With the chosen margin, 12 deg (team decision, 2026-12-06), share of seconds inside a run of N or more.**
+
+| Pooled / label | N >= 3 | N >= 5 | N >= 10 |
+|---|---|---|---|
+| **GOOD, all four** | **0 %** | **0 %** | **0 %** |
+| **BAD, all four** | **96 %** | **95 %** | **83 %** |
+| typing_bad (43 s) | 95 % | 91 % | 79 % |
+| reading_bad (41 s) | 100 % | 100 % | 100 % |
+| phone_bad (43 s) | 100 % | 100 % | 100 % |
+| drink_bad (41 s) | 88 % | 88 % | 51 % |
+| reading_good, typing_good, drink_good, phone_good | 0 % | 0 % | 0 % |
+| tall_start, tall_mid | 0 % | 0 % | 0 % |
+
+With a 5 s dwell (the design's 5 s hysteresis): no GOOD second was flagged and 95 % of BAD seconds were. A 10 s
+dwell drops BAD detection to 83 %, below the 85 % target, and would also leave less of the 5 s alert-latency
+allowance. Without a dwell, `drink_good` (the one GOOD activity that pulls the head forward, hold means 9 to 12
+deg below baseline) is flagged for 62 % of seconds at 8 deg, 14 % at 10 deg and 5 % at 12 deg; the dwell removes the
+rest.
+
+**Limits.** One person, one session, one camera placement (about 2 ft, lens at neck level). Postures were chosen
+deliberately and are far apart: BAD holds averaged 21 to 26 deg below baseline and GOOD holds 0 to 10 deg, so the
+in-between region, where subconscious slouching spends time, is hardly covered. The margin was chosen from the same
+data it is scored on (no held-out data). The camera lost the tags more when the phone or cup covered them
+(valid 61 to 71 % in `drink_good` and `phone_good`); those seconds are not counted, so the camera alone would be
+silent there. A few single readings at 24 to 28 deg (false clusters) appear in the per-hold ranges; the dwell hides
+them. The `tall_end` hold runs 31 s against a 20 s timer, so about 11 s were recorded after the timer ended and 21 %
+of its readings are beyond the margin (not used for the baseline).
+
+**Not done:** a second person (planned with Maeve, camera only), a second lighting condition, IMU and fused results,
+`cva_off_deg` ("good again" angle) and the camera-only DEGRADED values, the 5 s alert-latency measurement with the
+real buzzer path.
+
+## Posture margin and dwell: second person, same protocol (session mae1, live, camera only)
+
+**Live camera, scripted, one person (Maeve), camera only: no IMU, no fusion, not replay.** Same protocol,
+definitions, 12 deg margin, `--gap 2` and `--skip 5 --max-hold 36` as the natural3 section above (commit
+481ea31); recording `~/mae1.txt` stays on the Pi (numbers only, no frames). Her baseline is the pooled
+`tall_start` and `tall_mid` settled readings (27 readings) = **79.1 deg** (`tall_start` 81.2, `tall_mid` 77.0, so
+her two sit-tall holds differ by 4 deg; Tiffany's differed by 1.8 deg). Pooled GOOD = 181 settled valid seconds,
+pooled BAD = 172.
+
+**At 12 deg, share of seconds inside a run of N or more (with the natural3 numbers beside them).**
+
+| Pooled / label | Maeve N >= 3 | N >= 5 | N >= 10 | Tiffany N >= 5 |
+|---|---|---|---|---|
+| **GOOD, all four** | **6 %** | **6 %** | **6 %** | 0 % |
+| **BAD, all four** | **80 %** | **77 %** | **61 %** | 95 % |
+| typing_bad (44 s) | 95 % | 95 % | 82 % | 91 % |
+| reading_bad (46 s) | 100 % | 100 % | 100 % | 100 % |
+| phone_bad (39 s) | 95 % | 85 % | 59 % | 100 % |
+| drink_bad (43 s) | 28 % | 28 % | 0 % | 88 % |
+| drink_good (43 s) | 26 % | 26 % | 26 % | 0 % |
+| reading_good, typing_good, phone_good, tall_start, tall_mid | 0 % | 0 % | 0 % | 0 % |
+
+Per-second share beyond the margin, no dwell, pooled: GOOD 52 / 35 / 13 / 10 / **9** / 4 / 0 % and BAD
+87 / 85 / 84 / 84 / **81** / 77 / 58 % at 3 / 5 / 8 / 10 / **12** / 15 / 20 deg.
+
+**Result: the natural3 numbers did not carry over to this person.** With a 5 s dwell at 12 deg her GOOD
+false-alarm share is 6 % (above the 5 % target; Tiffany 0 %) and BAD detection 77 % (below 85 %; Tiffany 95 %).
+Both misses are camera only and from one scripted session each, so they are not the fused result.
+
+**Where the misses are.**
+- *drink_bad:* the first hold averaged 78.5 deg (0.6 deg below baseline, dx 5.5, dy 32.0 px, almost the same as
+  her `tall_start`), so the camera saw an upright head; the second averaged 67.9 deg. The tags measure the head
+  against the neck marker; if the trunk slumps and the head follows, that angle does not change. This is a
+  hypothesis; only IMU data from the same holds can confirm it. It bears on the open AND/OR question in DESIGN.md.
+- *drink_good:* one hold ran 11 s or more beyond the margin (mean 70.3 deg, range 60.9 to 89.3). Drinking pulled
+  the head forward for both people (Tiffany's drink_good was 9 to 12 deg below baseline), so it is the activity
+  most likely to cause false alarms.
+- *phone_bad:* 59 % at a 10 s dwell, 85 % at 5 s (one hold with 25 % lost readings).
+
+**Limits.** Two scripted sessions, one person each; no held-out data; the margin was chosen from the first
+person's data. The pooled two-person figures were not computed by the script (it reads one file at a time).
+Hold labels are the intended posture, not checked against the camera, which matters for `drink_bad`.
+
+**Not done:** the same session at other margins for Maeve (10 and 15 deg), IMU and fused results, a third person,
+a second lighting condition and camera side, `cva_off_deg` and the camera-only DEGRADED values, the 5 s
+alert-latency measurement.
+
+### mae1 at other margins (same recording, same definitions; 10 and 15 deg re-run)
+
+Pooled share of seconds inside a run of N or more at M deg below her 79.1 deg baseline (GOOD 181 s, BAD 172 s):
+
+| Margin | GOOD N>=3 / 5 / 10 | BAD N>=3 / 5 / 10 | drink_bad N>=5 | drink_good N>=5 |
+|---|---|---|---|---|
+| 10 deg | 9 / 7 / 7 % | 83 / 78 / 65 % | 30 % | 30 % |
+| 12 deg | 6 / 6 / 6 % | 80 / 77 / 61 % | 28 % | 26 % |
+| 15 deg | 3 / 3 / 0 % | 75 / 70 / 58 % | 12 % | 14 % |
+
+**No single margin meets both targets for this person with the camera alone:** the false-alarm share only falls
+under 5 % at 15 deg, where detection is 70 % (N >= 5); at 10 and 12 deg detection is 77 to 78 % with 6 to 7 %
+false alarms. Changing the margin moves the numbers by a few points; the two largest contributions stay where they
+are: `drink_bad` is caught for only 12 to 30 % of its seconds (the camera reads an almost upright head), and
+`drink_good` is flagged for 14 to 30 %. Without the `drink_bad` holds the other three BAD activities are caught
+for about 94 % of their seconds at 12 deg and N >= 5 (a diagnostic split made after seeing the data, not a result).
+A longer dwell does not remove the `drink_good` alarms (26 to 30 % at N >= 10): that hold has a sustained
+forward head. Not run: the same margins on the natural3 recording.
+
+### Note on the mae1 drink holds (added after the analysis)
+
+Maeve reports that in the `drink_good` and `drink_bad` holds she leaned back to take the drink. That is a second
+explanation for the `drink_bad` hold that read almost upright to the camera (leaning back does not lower the
+CVA), besides the trunk-slump hypothesis above, and it means these holds did not test what their labels say.
+The numbers above are left as measured; they are not removed or re-scored. Whether to keep the drink activity,
+and with what instruction (for example "bring the cup to you, do not lean back"), is a team decision to make
+before the next recording; a changed protocol must be reported as a changed protocol, with the mae1 figures
+kept alongside.
+
+**Decision (team, 2026-12-07): drinking is dropped from the labeled GOOD/BAD protocol** (`docs/RECORDING.md`,
+Session 4: typing, reading and phone only). The natural3 and mae1 figures above include the drink holds and stay as
+measured. Drinking caused most of the false alarms in both sessions, so later results without it will look better
+for that reason alone and say nothing about drinking; any comparison with natural3 or mae1 must name this.

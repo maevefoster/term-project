@@ -250,7 +250,22 @@ def print_dwell_table(rows, baseline_label, margin, dwells, gap=0):
     print()
 
 
-def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_margin=10.0, gap=0):
+def add_groups(rows, groups):
+    """Extra rows for pooled groups. `groups` is a list of (name, [labels]); every hold
+    whose label is in a group is copied once more under the group's name, so the margin
+    and dwell tables get one pooled row per group (e.g. all GOOD labels together)."""
+    extra = []
+    for name, labels in groups:
+        for r in rows:
+            if r["label"] in labels:
+                g = dict(r)
+                g["label"] = name
+                extra.append(g)
+    return rows + extra
+
+
+def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_margin=10.0, gap=0,
+                 groups=()):
     rows = [summarize_hold(h, skip) for h in holds]
     print(f"file: {name}")
     if not rows:
@@ -283,9 +298,10 @@ def print_report(name, holds, skip, baseline=None, margins=(), dwells=(), dwell_
               f"{rng:>15} {pct:>7}")
     print()
     if baseline:
-        print_margin_table(rows, baseline, margins)
+        trows = add_groups(rows, groups)
+        print_margin_table(trows, baseline, margins)
         if dwells:
-            print_dwell_table(rows, baseline, dwell_margin, dwells, gap)
+            print_dwell_table(trows, baseline, dwell_margin, dwells, gap)
     return rows
 
 
@@ -375,6 +391,15 @@ def selftest():
     # pooled baseline of several labels
     assert baseline_values([hold("a", [80.0, 80.0]), hold("b", [70.0, 70.0]), hold("c", [1.0])], "a, b") == [80.0, 80.0, 70.0, 70.0]
     assert margin_rows([hold("a", [80.0]), hold("b", [70.0]), hold("c", [60.0])], "a,b", [5.0])[0] == 75.0
+    # pooled groups: "good" = two holds (4 s at 80, 4 s at 70) -> 50% below 75; "bad" = 4 s at 60
+    rows_g = [hold("base", [80.0] * 4), hold("g1", [80.0] * 4), hold("g2", [70.0] * 4), hold("b1", [60.0] * 4)]
+    both = add_groups(rows_g, [("good", ["g1", "g2"]), ("bad", ["b1"])])
+    assert [r["label"] for r in both[-3:]] == ["good", "good", "bad"]
+    _, tbl = margin_rows(both, "base", [5.0])
+    by_g = {label: (n, pcts) for label, n, _, pcts in tbl}
+    assert by_g["good"] == (8, [50.0]) and by_g["bad"] == (4, [100.0]), by_g
+    _, dt = dwell_rows(both, "base", 5.0, [4])
+    assert {label: pcts for label, n, pcts in dt}["good"] == [50.0]
     print("posture_summary selftest: all checks passed")
 
 
@@ -401,6 +426,10 @@ def main(argv=None):
     p.add_argument("--gap", type=int, default=0,
                    help="with --dwell: a run survives up to this many lost readings in a row "
                         "(default 0: any lost reading ends the run)")
+    p.add_argument("--group", action="append", default=[], metavar="NAME=LABEL,LABEL",
+                   help="pool labels into one extra row in the margin and dwell tables, e.g. "
+                        "--group good=typing_good,reading_good --group bad=typing_bad,reading_bad "
+                        "(can be given several times)")
     p.add_argument("--selftest", action="store_true", help="run the built-in self-test and exit")
     args = p.parse_args(argv)
     try:
@@ -415,6 +444,15 @@ def main(argv=None):
     except ValueError:
         print("posture_summary: --dwell must be whole seconds >= 1 like 3,5,10", file=sys.stderr)
         return 2
+
+    groups = []
+    for g in args.group:
+        gname, eq, glabels = g.partition("=")
+        names = [x.strip() for x in glabels.split(",") if x.strip()]
+        if not gname.strip() or not eq or not names:
+            print("posture_summary: --group must look like NAME=label1,label2", file=sys.stderr)
+            return 2
+        groups.append((gname.strip(), names))
 
     if args.selftest:
         selftest()
@@ -433,7 +471,7 @@ def main(argv=None):
             status = 1
             continue
         print_report(name, parse_hold_data(lines, args.max_hold), args.skip, args.baseline, margins,
-                     dwells, args.dwell_margin, args.gap)
+                     dwells, args.dwell_margin, args.gap, groups)
     return status
 
 
