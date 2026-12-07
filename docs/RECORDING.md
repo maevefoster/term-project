@@ -41,6 +41,31 @@ camera-privacy rule).
    lower at the base of the neck, side-on to the camera, with a clear gap between them. Check with
    `./build/cam_debug`: both tags yellow, `good=2`, `OK CVA`. Press `q`.
 
+## Camera setup (reference placement)
+
+The design does not give a camera distance; this is the working reference from the 2026-12-06 bench check
+(measured roughly, not with a tape, so re-measure and replace these numbers). It gave steady readings:
+both tags 160-230 px, `good=2`, tall-sitting CVA 87-90 degrees with about 1 degree of jitter, tag spacing
+dx about 0 and dy about 41 px.
+
+- **Distance:** about 2 feet (60 cm) from the camera to the neck.
+- **Height:** the lens at neck level, between the two tags (ear tag above it, neck tag below it).
+- **Direction:** looking at your side, square-on, so the two tags are one above the other when sitting tall.
+- Mark the camera's feet or tripod position on the desk with tape so the same spot is used each session.
+
+Check before every recording (sit tall in `./build/cam_debug`, then `q`):
+
+1. Both tags yellow, `good=2`, `OK CVA`, with room around them: leaning forward moves the ear tag about
+   20 px sideways, so neither tag may sit near the picture edge.
+2. Each tag roughly 100-250 px.
+3. CVA steady within about 1-2 degrees while you sit still.
+4. Write down the tall reading (`EAR at=`, `NECK at=`, CVA) with the session notes. The camera may not
+   sit exactly where it did last time; the sit-tall baseline absorbs a small difference, but the tags
+   must stay fully in frame, so redo the placement if a tag is cut off or a tag is under 100 px.
+
+The margin is always measured from the same session's sit-tall baseline, so the absolute angle is not
+compared between sessions (the same posture read 82 degrees in one session and 88 in another).
+
 ## Three terminals
 
 Set the session's file name in each terminal with `F=...` (below: `F=sweep1`; use `sweep2`, `natural1`, ...).
