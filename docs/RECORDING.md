@@ -202,19 +202,23 @@ python3 tools/posture_summary.py --baseline tall_start --dwell 3,5,10 --dwell-ma
 ```
 Camera-only again; record the IMU in terminal B as in Session 2 so the raw readings are kept for replay.
 
-## Session 4: GOOD and BAD versions of each activity (about 11 minutes, one person)
+## Session 4: GOOD and BAD versions of each activity (about 9 minutes, one person)
 
 Why: in `natural2` every activity was done in whatever posture the person fell into, so a hold flagged
 as bad could not be called a false alarm or a correct catch. Here each activity is done twice on
 purpose, **GOOD** (sitting tall while doing it) and **BAD** (leaning in or slumping, the way it happens
 without noticing). The label says which, so detection and false-alarm rates have a known answer.
 
-File name `natural3` (camera only while the IMU is unavailable; keep the same setup as the camera setup
+Drinking was dropped from this session (team decision, 2026-12-07). `natural3` and `mae1` still contain
+`drink_good` and `drink_bad` holds and their results stay as reported; drinking was the main source of false
+alarms in both, so a session without it is not directly comparable and does not cover drinking.
+
+File name `natural4` (camera only while the IMU is unavailable; keep the same setup as the camera setup
 section above). Take the sit-tall readings first and last, and again halfway.
 
 Terminal C, after setting up `mark` (camera-only version if there is no IMU recorder):
 ```bash
-items="typing_good typing_bad reading_good reading_bad drink_good drink_bad phone_good phone_bad"
+items="typing_good typing_bad reading_good reading_bad phone_good phone_bad"
 sit() { mark transition; echo ">>> SIT TALL ($1): back on the chair, ears over shoulders, chin level (20 s)"; sleep 5
         mark $1; sleep 20; }
 sit tall_start
@@ -224,14 +228,13 @@ for it in $(shuf -e $items $items); do
   case $act in
     typing)  what="typing on the keyboard" ;;
     reading) what="reading something on the screen" ;;
-    drink)   what="taking sips from a cup or bottle" ;;
     phone)   what="using your phone" ;;
   esac
   if [ "$var" = good ]; then how="GOOD: stay sitting tall (ears over shoulders, back on the chair); raise the phone or cup to you instead of dropping your head"
   else how="BAD: lean in or slump the way you do when you stop paying attention; head forward, hold it"; fi
   mark transition; echo ">>> NEXT: $what"; echo ">>> $how"; sleep 6
   mark $it; echo ">>> $it (30 s, hold the posture, do not switch halfway)"; sleep 30
-  n=$((n+1)); [ $n -eq 8 ] && sit tall_mid
+  n=$((n+1)); [ $n -eq 6 ] && sit tall_mid
 done
 sit tall_end
 echo ">>> DONE"
@@ -239,7 +242,7 @@ echo ">>> DONE"
 
 Analysis, on the Pi (the baseline is the two sit-tall holds at the start and halfway):
 ```bash
-python3 tools/posture_summary.py --baseline tall_start,tall_mid --dwell 3,5,10 --gap 2 --dwell-margin 10 --skip 5 --max-hold 36 ~/natural3.txt
+python3 tools/posture_summary.py --baseline tall_start,tall_mid --dwell 3,5,10 --gap 2 --dwell-margin 12 --skip 5 --max-hold 36 --group good=reading_good,typing_good,phone_good --group bad=reading_bad,typing_bad,phone_bad ~/natural4.txt
 ```
 Read each `*_good` row as false alarms (it should stay near 0%) and each `*_bad` row as detection (it
 should be high), at each margin and dwell. State the denominators: seconds of settled valid readings, one
@@ -254,7 +257,7 @@ CLOCK_MONOTONIC. A second label file, written by `mark` with both clocks, lines 
 1. Stop the service (only one program may read the sensor): `sudo systemctl stop posture-supervisor`.
 2. Terminal A, camera recorder: unchanged (with the session's `F=`, for example `F=natural4`).
 3. Terminal B, IMU recording at 100 Hz, long enough for the whole timer (the Session 4 timer takes about
-   11 minutes; use 900 s):
+   9 minutes; 900 s is enough):
    ```bash
    cd ~/Documents/GitHub/term-project && ./build/imu_proc --sched other --record rec/natural4.csv --record-secs 900
    ```

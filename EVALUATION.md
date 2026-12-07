@@ -557,3 +557,8 @@ The numbers above are left as measured; they are not removed or re-scored. Wheth
 and with what instruction (for example "bring the cup to you, do not lean back"), is a team decision to make
 before the next recording; a changed protocol must be reported as a changed protocol, with the mae1 figures
 kept alongside.
+
+**Decision (team, 2026-12-07): drinking is dropped from the labeled GOOD/BAD protocol** (`docs/RECORDING.md`,
+Session 4: typing, reading and phone only). The natural3 and mae1 figures above include the drink holds and stay as
+measured. Drinking caused most of the false alarms in both sessions, so later results without it will look better
+for that reason alone and say nothing about drinking; any comparison with natural3 or mae1 must name this.
