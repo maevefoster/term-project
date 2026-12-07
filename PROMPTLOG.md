@@ -187,3 +187,7 @@ until those runs passed.
   `cam_proc` can't share the camera; we chose "viewer before, numbers during". Claude added `posture_cue.py
   --camcheck` (stops the service, opens `build/cam_debug`, restarts the service and waits for a new hub) and a live
   camera line under the cues, with self-tests. Not yet run on the Pi.
+- **Asked (same day, after scoring F1):** F1 missed the 85 % detection target in every configuration. Claude traced
+  the main cause to camera gaps (each tick used only the latest camera message) and proposed a camera hold; Maeve
+  approved. Claude generated `cam_hold_s` and `cam_gate_reading()` (hub and `fusion_replay`), the camera-only
+  timer pause in `fusion.c`, the `--camcheck` wait for a valid pitch, and tests. Not yet built on the Pi.

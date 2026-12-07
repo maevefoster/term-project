@@ -64,6 +64,9 @@ struct fusion_input {
     int cam_no_markers;      /* connected, fresh, status NO_MARKERS */
     float cva_deg;
     float cva_confidence;    /* 0..1 */
+    int cam_gap;             /* camera gate counts the camera but no CVA, even
+                                held (cam_hold_s set): a camera-only tick then
+                                pauses the timers instead of resetting them */
 
     int calibrate_request;   /* start a new calibration now */
 

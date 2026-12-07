@@ -48,6 +48,7 @@ struct tick {
     double cva;
     double conf;      /* 0 means 1.0 */
     int no_markers;
+    int gap;          /* camera gap: gate counts, no CVA even held */
     double motion;
     int recal;
 };
@@ -65,6 +66,7 @@ static struct fusion_output run(struct fusion_state *s, const struct posture_par
     in.motion_dps = (float)t.motion;
     in.cam_usable = t.cam;
     in.cam_no_markers = t.no_markers;
+    in.cam_gap = t.gap;
     in.cva_deg = (float)t.cva;
     in.cva_confidence = (float)(t.conf > 0 ? t.conf : 1.0);
     in.calibrate_request = t.recal;
@@ -252,6 +254,31 @@ static void test_cam_only(void)
     CHECK(out.state == POSTURE_SLOUCH && NEAR(out.cva_dev, 10, 1e-4));
 }
 
+/* Camera gap in camera-only mode (after F1): the timers pause instead of
+ * resetting, so 3 bad + 2 gap + 2 bad ticks reach the 5 s dwell. Without the
+ * gap flag (cam_hold_s unset) the same gap resets to UNKNOWN as before. */
+static void test_cam_only_gap_pauses(void)
+{
+    struct posture_params p = params(BASE, CAM);
+    struct fusion_state s;
+    struct fusion_output out;
+
+    calibrated(&s, &p, (struct tick){ .imu = 1, .cam = 1, .cva = 50 });
+    out = repeat(&s, &p, (struct tick){ .cam = 1, .cva = 50 }, 3);
+    CHECK(out.state == POSTURE_GOOD);
+    out = repeat(&s, &p, (struct tick){ .cam = 1, .cva = 40 }, 3);
+    CHECK(out.state == POSTURE_GOOD && s.bad_s == 3);
+    out = repeat(&s, &p, (struct tick){ .gap = 1 }, 2);
+    CHECK(out.state == POSTURE_GOOD && s.bad_s == 3 && strcmp(out.rule, "cam-only") == 0);
+    CHECK(strstr(out.note, "timers paused") != NULL);
+    out = repeat(&s, &p, (struct tick){ .cam = 1, .cva = 40 }, 2);
+    CHECK(out.state == POSTURE_SLOUCH);
+
+    /* No gap flag: the old reset (no usable sensor, UNKNOWN). */
+    out = run(&s, &p, (struct tick){ 0 });
+    CHECK(out.state == POSTURE_UNKNOWN && s.bad_s == 0);
+}
+
 static void test_away(void)
 {
     struct posture_params p = params(BASE, "away_motion_dps = 60\naway_s = 3\n");
@@ -349,6 +376,7 @@ int main(void)
     test_both_and_rule();
     test_both_or_rule();
     test_cam_only();
+    test_cam_only_gap_pauses();
     test_away();
     test_rezero();
     if (failures) {

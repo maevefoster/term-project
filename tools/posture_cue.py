@@ -359,7 +359,9 @@ CAM_PRESENT = ("ok", "NO_MARKERS", "no_cva")   # hub's cam= values with cam_proc
 
 def wait_hub_ready(status_path, old_pid, wait_s):
     """After a service restart: None once a NEW hub (pid differs from old_pid
-    and is alive) reports the IMU ok and the camera present, else why not.
+    and is alive) reports the IMU ok with a valid pitch (the filter has measured
+    its gyro bias: sit still) and the camera present, else why not. In F1 the
+    pitch came 14 s after the restart, so the first calibration hold was lost.
     The pid check matters because a stopped hub can leave its last status
     file behind, which would still say imu=ok."""
     deadline = time.monotonic() + wait_s
@@ -371,11 +373,13 @@ def wait_hub_ready(status_path, old_pid, wait_s):
             alive = pid > 0 and pid != old_pid and (os.kill(pid, 0) is None)
         except (ValueError, ProcessLookupError, PermissionError):
             alive = False
-        if alive and st.get("imu") == "ok" and st.get("cam") in CAM_PRESENT:
+        if (alive and st.get("imu") == "ok" and st.get("cam") in CAM_PRESENT
+                and st.get("pitch_deg", "none") != "none"):
             return None
         time.sleep(0.5)
     return (f"hub not ready {wait_s:.0f} s after the restart "
-            f"(imu={st.get('imu', '?')}, cam={st.get('cam', '?')}); see journalctl -u {SERVICE}")
+            f"(imu={st.get('imu', '?')}, cam={st.get('cam', '?')}, "
+            f"pitch_deg={st.get('pitch_deg', '?')}); see journalctl -u {SERVICE}")
 
 
 def camcheck(viewer=None, status_path=STATUS_FILE, wait_s=45.0):
@@ -414,7 +418,7 @@ def camcheck(viewer=None, status_path=STATUS_FILE, wait_s=45.0):
         started = sudo(["systemctl", "start", SERVICE]).returncode == 0
     if not started:
         return f"could not start {SERVICE}: run sudo systemctl start {SERVICE}"
-    print("waiting for hub to report both sensors ...")
+    print("waiting for hub to report both sensors and a pitch (sit still) ...")
     return wait_hub_ready(status_path, old_pid, wait_s)
 
 
@@ -675,12 +679,16 @@ def self_test():
 
         # --camcheck: refuses without the viewer (before any sudo or stop).
         assert "make camdebug" in camcheck(viewer=os.path.join(d, "no_viewer"), status_path=stp)
-        # Ready only for a new, live hub with both sensors.
+        # Ready only for a new, live hub with both sensors and a pitch.
         me = os.getpid()
+        ready = tick.replace("hub_pid=1", "hub_pid=%d" % me) + "pitch_deg=11.50\n"
         with open(stp, "w") as f:
-            f.write(tick.replace("hub_pid=1", "hub_pid=%d" % me) % (6, "ok", 1, "84", "0"))
+            f.write(ready % (6, "ok", 1, "84", "0"))
         assert wait_hub_ready(stp, me, 0.3) is not None      # same pid: the old hub's file
-        assert wait_hub_ready(stp, 1, 0.3) is None           # new pid, alive, both sensors
+        assert wait_hub_ready(stp, 1, 0.3) is None           # new pid, alive, both sensors, pitch
+        with open(stp, "w") as f:
+            f.write(ready.replace("pitch_deg=11.50", "pitch_deg=none") % (6, "ok", 1, "84", "0"))
+        assert "pitch_deg=none" in wait_hub_ready(stp, 1, 0.3)   # still measuring the gyro bias
         with open(stp, "w") as f:
             f.write(tick.replace("hub_pid=1", "hub_pid=%d" % me) % (7, "ABSENT", 0, "none", "none"))
         assert "cam=ABSENT" in wait_hub_ready(stp, 1, 0.3)

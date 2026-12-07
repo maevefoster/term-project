@@ -63,6 +63,7 @@ struct posture_params {
      * Unset: no gate (the latest camera message decides, as before). */
     double cam_acquire_s;         /* valid CVA this long in a row before the camera counts */
     double cam_lost_s;            /* no valid CVA this long before it stops counting (M2: 10 s) */
+    double cam_hold_s;            /* last valid CVA used up to this old; unset: no hold */
 
     /* DEGRADED(imu-only): stricter values, camera unavailable. */
     double imu_only_slouch_on_deg;

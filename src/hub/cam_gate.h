@@ -20,8 +20,15 @@
  * Unset settings mean no gate: acquire on the first valid tick, drop on the
  * first tick without one (the behavior before the gate).
  *
- * While the camera counts but this tick has no valid CVA, hub passes no CVA
- * to fusion (never a stale one): that tick is decided by the IMU alone.
+ * Camera hold (cam_hold_s, team decision 2026-12-07 after session F1):
+ * single frames without markers are common even with the tags in view (F1:
+ * 217 ticks without a valid CVA while the gate counted the camera, most of
+ * them gaps of 1-3 s). cam_gate_reading() gives fusion this tick's CVA, or,
+ * with cam_hold_s set, the last valid CVA if it is at most cam_hold_s old.
+ * Never older than that, and never once the gate stops counting. A tick
+ * with no CVA after the hold while the gate still counts is a "camera gap"
+ * (fusion pauses its timers in camera-only mode instead of resetting them).
+ * Unset: no hold and no gap (the behavior before: such a tick has no CVA).
  */
 #ifndef POSTURE_CAM_GATE_H
 #define POSTURE_CAM_GATE_H
@@ -33,6 +40,18 @@ struct cam_gate {
     int valid_ticks;        /* ticks in a row with a valid CVA */
     int have_valid;         /* last_valid_ns is meaningful */
     int64_t last_valid_ns;  /* time of the last tick with a valid CVA */
+    float last_cva;         /* that tick's CVA and confidence (for the hold) */
+    float last_conf;
+};
+
+/* What cam_gate_reading() gives fusion for one tick. */
+struct cam_reading {
+    int usable;     /* cva/conf are valid for fusion this tick */
+    int held;       /* ... and they are the last valid ones, held_s old */
+    int gap;        /* gate counts, cam_hold_s set, but nothing recent: pause */
+    float cva;
+    float conf;
+    double held_s;
 };
 
 void cam_gate_init(struct cam_gate *g);
@@ -42,5 +61,11 @@ void cam_gate_init(struct cam_gate *g);
  * the settings (NAN = unset). Returns 1 when counting changed. */
 int cam_gate_step(struct cam_gate *g, int64_t now_ns, int present, int valid, double acquire_s,
                   double lost_s);
+
+/* Call after cam_gate_step() on the same tick, with the same valid flag and
+ * this tick's CVA and confidence (ignored when not valid). hold_s: the
+ * cam_hold_s setting (NAN = unset = no hold, no gap). */
+struct cam_reading cam_gate_reading(struct cam_gate *g, int64_t now_ns, int valid, float cva,
+                                    float conf, double hold_s);
 
 #endif

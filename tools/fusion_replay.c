@@ -149,10 +149,18 @@ static void run_tick(struct replay *r, double tick_s)
         in.pitch_deg = (float)r->imu.value;
         in.motion_dps = (float)r->imu.motion_peak;
     }
-    in.cam_usable = r->gate.counting && cam_valid;
-    if (in.cam_usable) {
-        in.cva_deg = (float)r->cam.value;
-        in.cva_confidence = (float)r->cam.confidence;
+    {
+        /* As hub's run_fusion(): this tick's CVA, or the held one (cam_hold_s). */
+        struct cam_reading cr = cam_gate_reading(&r->gate, in.now_ns, cam_valid,
+                                                 (float)r->cam.value, (float)r->cam.confidence,
+                                                 r->params->cam_hold_s);
+
+        in.cam_usable = cr.usable;
+        in.cam_gap = cr.gap;
+        if (cr.usable) {
+            in.cva_deg = cr.cva;
+            in.cva_confidence = cr.conf;
+        }
     }
     in.cam_no_markers = cam_no_markers;
     /* Not calibrated yet and not in the calibration hold: no pitch for the

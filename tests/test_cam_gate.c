@@ -85,8 +85,71 @@ static void test_unset_is_no_gate(void)
     CHECK(cam_gate_step(&g, S(3), 1, 0, 0, 0) == 1 && !g.counting);
 }
 
+/* cam_hold_s (2 s, after F1): short gaps use the last valid CVA; longer
+ * ones are gaps; nothing is held once the gate stops counting. */
+static void test_hold(void)
+{
+    struct cam_gate g;
+    struct cam_reading r;
+    int64_t t = 0;
+
+    cam_gate_init(&g);
+    for (int i = 0; i < 3; i++) { /* acquire with readings 70, 71, 72 */
+        cam_gate_step(&g, S(t), 1, 1, 3, 10);
+        r = cam_gate_reading(&g, S(t), 1, 70.0f + (float)i, 0.5f, 2);
+        t++;
+    }
+    CHECK(g.counting && r.usable && !r.held && !r.gap && r.cva == 72.0f && r.conf == 0.5f);
+
+    /* Gap of 1 and 2 ticks: the last reading (72), held 1 and 2 s. */
+    cam_gate_step(&g, S(t), 1, 0, 3, 10);
+    r = cam_gate_reading(&g, S(t), 0, 99.0f, 0.9f, 2); /* invalid values ignored */
+    t++;
+    CHECK(r.usable && r.held && !r.gap && r.cva == 72.0f && r.conf == 0.5f && r.held_s == 1.0);
+    cam_gate_step(&g, S(t), 1, 0, 3, 10);
+    r = cam_gate_reading(&g, S(t), 0, 0.0f, 0.0f, 2);
+    t++;
+    CHECK(r.usable && r.held && r.held_s == 2.0);
+    /* Third tick: older than 2 s, a gap (the gate still counts). */
+    cam_gate_step(&g, S(t), 1, 0, 3, 10);
+    r = cam_gate_reading(&g, S(t), 0, 0.0f, 0.0f, 2);
+    t++;
+    CHECK(g.counting && !r.usable && r.gap);
+    /* A new valid reading replaces the held one. */
+    cam_gate_step(&g, S(t), 1, 1, 3, 10);
+    r = cam_gate_reading(&g, S(t), 1, 65.0f, 0.6f, 2);
+    t++;
+    CHECK(r.usable && !r.held && r.cva == 65.0f);
+    cam_gate_step(&g, S(t), 1, 0, 3, 10);
+    r = cam_gate_reading(&g, S(t), 0, 0.0f, 0.0f, 2);
+    t++;
+    CHECK(r.held && r.cva == 65.0f && r.conf == 0.6f);
+
+    /* Unplug: the gate stops counting at once; nothing held, no gap. */
+    cam_gate_step(&g, S(t), 0, 0, 3, 10);
+    r = cam_gate_reading(&g, S(t), 0, 0.0f, 0.0f, 2);
+    CHECK(!g.counting && !r.usable && !r.gap);
+}
+
+/* Unset hold: no hold and no gap (the behavior before the hold). */
+static void test_hold_unset(void)
+{
+    struct cam_gate g;
+    struct cam_reading r;
+
+    cam_gate_init(&g);
+    cam_gate_step(&g, S(0), 1, 1, NAN, NAN);
+    r = cam_gate_reading(&g, S(0), 1, 80.0f, 0.5f, NAN);
+    CHECK(r.usable && r.cva == 80.0f);
+    cam_gate_step(&g, S(1), 1, 0, 3, 10); /* a gate with times, to keep counting */
+    r = cam_gate_reading(&g, S(1), 0, 0.0f, 0.0f, NAN);
+    CHECK(g.counting && !r.usable && !r.held && !r.gap);
+}
+
 int main(void)
 {
+    test_hold();
+    test_hold_unset();
     test_acquire_and_lose();
     test_stray_and_gaps();
     test_unplug_drops_at_once();

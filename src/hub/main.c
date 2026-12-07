@@ -662,12 +662,21 @@ static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
         in.pitch_deg = imu->last_imu.pitch_deg;
         in.motion_dps = imu->last_imu.motion_dps;
     }
-    /* Only while the gate says the camera counts, and only a CVA from this
-     * tick: during a short marker gap the IMU decides alone (cam_gate.h). */
-    in.cam_usable = h->cam_gate.counting && hub_source_fresh(&cam->st, now);
-    if (in.cam_usable) {
-        in.cva_deg = cam->last_cam.cva_deg;
-        in.cva_confidence = cam->last_cam.confidence;
+    /* Only while the gate says the camera counts: this tick's CVA, or with
+     * cam_hold_s set the last valid one up to cam_hold_s old; a longer gap
+     * is flagged so camera-only fusion pauses (cam_gate.h). on_tick() has
+     * already stepped the gate this tick. */
+    {
+        int valid = hub_source_fresh(&cam->st, now);
+        struct cam_reading r = cam_gate_reading(&h->cam_gate, now, valid, cam->last_cam.cva_deg,
+                                                cam->last_cam.confidence, h->params.cam_hold_s);
+
+        in.cam_usable = r.usable;
+        in.cam_gap = r.gap;
+        if (r.usable) {
+            in.cva_deg = r.cva;
+            in.cva_confidence = r.conf;
+        }
     }
     in.cam_no_markers = cam->st.connected && cam->st.have_msg &&
                         now - cam->st.last_rx_ns <= HUB_STALE_NS &&

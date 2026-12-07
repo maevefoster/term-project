@@ -37,6 +37,7 @@ const struct posture_param_def posture_param_defs[] = {
     CHOICE(fusion_rule, "and|or", "both sensors: bad needs pitch AND CVA (M2), or either (or)"),
     NUM(cam_acquire_s, 0, 60, "s", "valid CVA this long in a row before the camera counts"),
     NUM(cam_lost_s, 0, 120, "s", "no valid CVA this long before the camera stops counting"),
+    NUM(cam_hold_s, 0, 10, "s", "while it counts, use the last valid CVA up to this old (unset: no hold)"),
     NUM(imu_only_slouch_on_deg, 0, 90, "deg", "IMU-only: pitch deviation that counts as bad"),
     NUM(imu_only_slouch_off_deg, 0, 90, "deg", "IMU-only: pitch deviation good again"),
     NUM(imu_only_slouch_dwell_s, 0, 120, "s", "IMU-only: bad for this long before SLOUCH"),

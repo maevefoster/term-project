@@ -742,3 +742,50 @@ strong +28.2, +30.6, +29.9.
 - The 12 missed slouch ticks at 7/4 are at hold starts (the 5-s dwell after the 5-s skip), mostly phone holds.
 
 **Not covered:** a second subject, the camera, fused and camera-only confusion matrices, natural work (Phase D).
+
+## F1: first fused session (IMU and camera together), scored by REPLAY (2026-12-07)
+
+**Session:** live on the Pi, one sitter, cable-limited, `posture_cue.py --trace ~/bench/f1bb.csv --camcheck`
+(seed in `f1bb_sync.txt`): 15 s calibration hold, 3 shuffled rounds of 30 s holds, 33 cues, 14.3 min. Hub's
+SIGUSR2 trace held 8,607 IMU and 4,304 camera messages (10 Hz and 5 Hz throughout). `f1.csv` and `f1b.csv` are
+false starts (stopped after one or two cues), not used. **Scoring is a REPLAY** of the trace through
+`src/hub/cam_gate.c` and `src/hub/fusion.c` (`build/fusion_replay --trace --sensors imu|cam|both --calib-label
+"GOOD upright"`, `/etc/posture/posture.conf` of commit 8cfe579), `tools/posture_eval.py score` (first 5 s after
+each label skipped; IGNORE labels not scored; denominators include UNKNOWN ticks).
+
+| Run | Detection | False positives | UNKNOWN of 564 scored s |
+|---|---|---|---|
+| IMU only (`imu_only` 7/4) | 57.9 % | 0.0 % | 65 |
+| Camera only (`cam_only` 12/8) | 14.6 % | 0.0 % | 361 |
+| Both, AND (pitch 10/6, CVA 12/8) | 42.4 % | 0.0 % | 65 |
+| Both, OR | 63.9 % | 0.0 % | 65 |
+| Both, AND, pitch 7/4 | 45.0 % | 0.0 % | 65 |
+| Both, AND, pitch 8/5 | 43.4 % | 0.0 % | 65 |
+| Both, OR, pitch 7/4 | 68.9 % | 0.0 % | 65 |
+| Both, OR, pitch 8/5 | 66.2 % | 0.0 % | 65 |
+
+**Targets:** fused detection >= 85 %: **missed in every configuration**; fused false positives < 5 %: met;
+fused better than either sensor alone: met for OR only (AND is below IMU-only).
+
+**Why (from the trace and the replay notes):**
+- *Calibration came late.* `--camcheck` restarted the service just before the cues; pitch became valid 14.3 s
+  into the 15 s calibration hold, so the replay calibrated on the second upright hold (about 75 s in). 50 of
+  the 65 UNKNOWN seconds are the two slouch holds before that.
+- *Camera gaps.* In the fused run, 217 ticks had no valid CVA while the gate counted the camera (gaps of 1 s:
+  49, 2 s: 29, 3 s: 14, 4 s: 4, 5 s or more: 8). Each tick used only the latest camera message, so those ticks
+  fell back to the IMU-only rule; camera-only reset its timers to UNKNOWN on each one, so it rarely reached the
+  5 s dwell.
+- *AND misses back-only slouches.* Mean CVA deviation from the calibrated upright in the mild holds was about 5,
+  9 and 13 deg (CVA threshold 12), consistent with DESIGN.md item 8 (the camera cannot see a back-only tilt).
+  Per-hold detection under AND: mild 0, 0, 9 of 25; strong 25, 22; lean-in 25, 10; phone 19, 18, and 0 for a
+  phone hold where the pitch read at the baseline.
+- *IMU baseline drift.* Mean pitch of the upright holds ranged 5.1-15.7 deg within the session.
+- *Confidence.* 96 % of valid camera readings had confidence 0.45-0.65; readings in the second away hold
+  (0.52-0.59, the sitter stayed partly in view because of the cable) looked like any other, so
+  `min_cva_confidence` cannot separate them; it stays unset.
+- *Away holds* are not an AWAY test: the cable kept the sitter partly in view (the camera still found the tags
+  in parts of all three away holds). AWAY settings stay unset.
+
+**Changes made from this (unverified when written):** `cam_hold_s = 2` and the camera-only timer pause
+(DESIGN.md, camera gate), and `--camcheck` waits for a valid pitch. Re-score F1 with them before choosing
+`fusion_rule` and the fused pitch thresholds.

@@ -237,6 +237,17 @@ void fusion_step(struct fusion_state *s, const struct fusion_input *in, struct f
         if (!SET(con) && missing(out, "cam_only_cva_on_deg")) goto unknown;
         if (!SET(coff) && missing(out, "cam_only_cva_off_deg")) goto unknown;
         if (!SET(dwell) && missing(out, "cam_only_slouch_dwell_s")) goto unknown;
+    } else if (in->cam_gap && !isnan(s->base_cva)) {
+        /* Camera-only, and the camera still counts but has no CVA this tick
+         * (a gap longer than cam_hold_s, shorter than cam_lost_s). F1 showed
+         * that resetting here keeps camera-only from ever reaching the 5 s
+         * dwell; pausing keeps the state and both timers as they are, so a
+         * slouch on both sides of the gap still adds up. */
+        out->rule = "cam-only";
+        snprintf(out->note, sizeof out->note, "cam-only: camera gap, timers paused (%s %d s)",
+                 s->bad_s ? "bad" : "good", s->bad_s ? s->bad_s : s->good_s);
+        out->state = s->state;
+        return;
     } else {
         snprintf(out->note, sizeof out->note, "no usable sensor");
         goto unknown;

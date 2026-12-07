@@ -10,6 +10,8 @@ void cam_gate_init(struct cam_gate *g)
     g->valid_ticks = 0;
     g->have_valid = 0;
     g->last_valid_ns = 0;
+    g->last_cva = 0.0f;
+    g->last_conf = 0.0f;
 }
 
 int cam_gate_step(struct cam_gate *g, int64_t now_ns, int present, int valid, double acquire_s,
@@ -46,4 +48,38 @@ int cam_gate_step(struct cam_gate *g, int64_t now_ns, int present, int valid, do
         }
     }
     return g->counting != was;
+}
+
+struct cam_reading cam_gate_reading(struct cam_gate *g, int64_t now_ns, int valid, float cva,
+                                    float conf, double hold_s)
+{
+    struct cam_reading r = { 0, 0, 0, 0.0f, 0.0f, 0.0 };
+    double age_s;
+
+    if (!g->counting)
+        return r; /* the camera doesn't count: no CVA, and no gap either */
+    if (valid) {
+        /* This tick's own reading; remember it for the hold. */
+        g->last_cva = cva;
+        g->last_conf = conf;
+        r.usable = 1;
+        r.cva = cva;
+        r.conf = conf;
+        return r;
+    }
+    if (isnan(hold_s))
+        return r; /* unset: no hold, no gap (behavior before the hold) */
+    /* cam_gate_step() set last_valid_ns on this reading's tick; it clears
+     * have_valid when the camera goes away, so a hold never crosses an unplug. */
+    age_s = g->have_valid ? (double)(now_ns - g->last_valid_ns) / NS_PER_S_D : INFINITY;
+    if (age_s <= hold_s) {
+        r.usable = 1;
+        r.held = 1;
+        r.held_s = age_s;
+        r.cva = g->last_cva;
+        r.conf = g->last_conf;
+    } else {
+        r.gap = 1;
+    }
+    return r;
 }

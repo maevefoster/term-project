@@ -158,6 +158,8 @@ static void test_choice(void)
     CHECK(parse("cam_acquire_s = 3\ncam_lost_s = 10\n", &p, err) == 0);
     CHECK(p.cam_acquire_s == 3.0 && p.cam_lost_s == 10.0);
     expect_error("cam_lost_s = 500\n", "outside");
+    CHECK(parse("cam_hold_s = 2\n", &p, err) == 0 && p.cam_hold_s == 2.0);
+    expect_error("cam_hold_s = 11\n", "outside");
 }
 
 static void test_format_and_diff(void)
