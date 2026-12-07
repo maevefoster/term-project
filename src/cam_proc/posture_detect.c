@@ -47,11 +47,14 @@ void posture_cfg_default(posture_cfg_t *c)
 {
     /* Purple, widened a little toward blue-violet because webcams often render
      * purple a bit bluish. Tune with cam_debug (click a sticker, read H/S/V).
-     * Values tuned live with our sticky-note tags (DESIGN.md, items 6 and 7):
-     * the brightness minimum 0.40 keeps dark, noisy pixels out, and
-     * min_pixels 30 keeps tiny fragments from being taken as a tag (our tags
-     * are about 100-150 pixels). */
-    c->marker = (hsv_range_t){ 250.f, 310.f, 0.38f, 0.40f };
+     * Values tuned live with our sticky-note tags (DESIGN.md, items 6, 7 and 9):
+     * the webcam's auto-exposure makes the tags paler in a darker or brighter
+     * spot (saturation 0.21-0.37 in our clicks), so the saturation minimum is
+     * low (0.18); white walls and background read saturation 0.00-0.06, and
+     * the hue window keeps skin and warm colors out. The brightness minimum
+     * 0.35 keeps dark, noisy pixels out, and min_pixels 30 keeps tiny
+     * fragments from being taken as a tag (our tags are about 100-250 pixels). */
+    c->marker = (hsv_range_t){ 248.f, 308.f, 0.18f, 0.35f };
     c->min_pixels   = 30;
     c->good_pixels  = 60;
     c->max_sigma_px = 12.f;

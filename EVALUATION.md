@@ -298,6 +298,24 @@ The Ctrl-C stop of a supervisor started by hand was not re-tested (same stop cod
 **Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, and anything
 needing the camera.
 
+## Marker color range across three lighting conditions (2026-12-06, live, camera only)
+
+Live runs on the Pi with `cam_debug` (numbers only, no images saved). The three spots: a darker spot, a brighter
+spot, and the usual spot. The webcam's auto-exposure changes how pale the tags look. Counts below were made by
+hand from the pasted logs; the tags were not moved on purpose, so these are valid-reading rates, not accuracy.
+
+| Setting (hue, S min, V min) | Darker spot | Brighter spot | Usual spot |
+|---|---|---|---|
+| 250-310, 0.38, 0.40 (previous default) | tags rejected: clicks S 0.21-0.28; about 14% valid seconds in the failing session | not run | about 90% in earlier sessions |
+| 250-310, 0.15, 0.40 (first loosening) | 38 of 51 | 15 of 27 | 20 of about 85, three false OK readings (neck tag at the picture corner), clusters up to 44 |
+| **248-308, 0.18, 0.35 (new default)** | **48 of 49** | **23 of 24** (after the tags came into view) | **34 of 43** (after the tags came into view) |
+
+Tag clicks with the new setting: hue 250-285, S 0.22-0.37, V 0.52-0.89. White wall and background clicks: S 0.00-0.06
+(rejected). Clicks on other things, hue 343-357 (rejected by the hue window). Details and open items: DESIGN.md item 9.
+
+**Not done:** the lower hue edge near 244 (the ear tag reads 250-253 in the usual spot), fragments that shift a centroid,
+a maximum pair separation, other people and rooms, and recording sessions of the labeled postures in these conditions.
+
 ## Mechanism C quick check: jitter benchmark, 60 s per configuration (2026-12-05, live, IMU only)
 
 **Live run on the Pi, not replay. A pipeline check, not the evaluation run:** the design asks for 30 minutes per
