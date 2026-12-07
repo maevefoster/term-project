@@ -706,3 +706,39 @@ dropped; `tools/soak.sh` now also handles the hang-up signal, so a dropped sessi
 - The camera was not used by fusion at all: the restored calibration has no CVA baseline (`cva_base_deg=none`),
   so fusion ran imu-only throughout. With a CVA baseline and the CVA thresholds unset, the both-sensor rule would
   give UNKNOWN instead.
+
+## Phase C session C3: one-terminal cues, IMU only (2026-12-07, live recording, scored by replay)
+
+**Live recording, analyzed by replay.** `python3 tools/posture_cue.py --record ~/bench/c3.csv` (recording, cues and
+labels in one command), 28 cued holds of 30 s (15 s calibration first), 3 shuffled rounds, 82814 samples at 100 Hz,
+0 absent. Labels inserted by `tools/sync_labels.py` from the cue tool's sidecar; all 29 were kept. Raw files in
+`bench/` (copied to `C:\Users\maeve\bench\`). A session C2 before it lost its calibration hold (the cues started
+9.5 s before the recording, while the sudo prompt waited); that is why the cue tool now starts the recording itself.
+
+**First replay (commit 8e445ab): not usable for thresholds.** The filter's start-up bias waited 25.5 s for 2 s
+within 3 °/s (2553 samples `measuring_bias`), so the 15-s calibration hold had no pitch and the replay calibrated
+on the next still stretch, a phone hold (baseline 23.5°). Detection was 48-53 % at every threshold.
+
+**Rescored at commit 34a7f2b** (start-up bias accepts 6 °/s; `fusion_replay --calib-label "GOOD upright"`), same
+recording. Pitch valid after 2.4 s (241 samples `measuring_bias`); calibration in the first upright hold at 7 s,
+baseline 8.90° (range 1.15° over 5 s). `make test` passed on the Pi at this commit.
+
+| imu_only on / off | Detection | False positive |
+|---|---|---|
+| 5 / 2 | 96.4 % (291/302) | 17.8 % (42/236) |
+| 6 / 3 | 96.4 % (291/302) | 11.0 % (26/236) |
+| 7 / 4 | 96.0 % (290/302) | 0.0 % (0/236) |
+| 8 / 5 | 96.0 % (290/302) | 0.0 % (0/236) |
+
+1-s ticks, first 5 s after each label change left out, UNKNOWN ticks in the denominators (4 GOOD ticks before
+calibration finished). 7/4 was chosen on C1, so C3 is a session it was not tuned on: **both targets met at 7/4
+(detection ≥ 85 %, false positives < 5 %), IMU only, one subject.**
+
+Pitch per hold, deviation from the 8.90° baseline (p50): upright +0.9, +5.4, +1.8, -1.5, -6.8, -6.4, +0.6;
+recline -1.7, +2.3, -2.0; mild slouch +10.7, +16.6, +12.3; lean-in +25.2, +22.0, +16.2; phone +15.1, +25.7, +24.2;
+strong +28.2, +30.6, +29.9.
+- The gap between upright and slouch is narrow: the upright hold at 76 s sat at +5.4° (it was all SLOUCH at 6/3 and
+  all GOOD at 7/4), and the weakest slouch at +10.7°. Upright varied 12° across the session (-6.8 to +5.4).
+- The 12 missed slouch ticks at 7/4 are at hold starts (the 5-s dwell after the 5-s skip), mostly phone holds.
+
+**Not covered:** a second subject, the camera, fused and camera-only confusion matrices, natural work (Phase D).

@@ -405,7 +405,7 @@ What counts as good or bad posture, and how the IMU filter behaves, is set by nu
 | `cva_on_deg` / `cva_off_deg` | unset | CVA deviation, same idea (needs camera data) |
 | `min_cva_confidence` | unset | CVA readings below this confidence are ignored |
 | `slouch_dwell_s` / `good_dwell_s` | 5 (design) / 3 | bad this long before SLOUCH / good this long before GOOD |
-| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | 10, 6, 5 (provisional) | DEGRADED(imu-only); stricter values to be decided |
+| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | 7, 4, 5 (7/4 team decision 2026-12-07 from C1 and C3; was 10/6 provisional) | DEGRADED(imu-only) |
 | `cam_only_cva_on_deg`, `_off_deg`, `cam_only_slouch_dwell_s` | unset | DEGRADED(cam-only) |
 | `away_motion_dps`, `away_s` | unset (AWAY off) | no markers and IMU motion at least this large on this many ticks: AWAY |
 | `rezero_after_s` | 60 (design) | camera good while the IMU is off baseline this long: re-zero the IMU |
