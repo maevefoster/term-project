@@ -7,7 +7,7 @@
  * arrives on identifies its sender. A new connection from a source replaces
  * the old one, so a restarted process simply reconnects. Each tick also
  * reloads the posture settings file if it was saved (or on SIGHUP) and runs
- * the student-written fusion (fusion.c), logging posture changes.
+ * the fusion state machine (fusion.c), logging posture changes.
  */
 #define _GNU_SOURCE /* accept4 */
 #include <errno.h>
@@ -69,17 +69,6 @@ struct hub_link {
     struct msg_cam_data last_cam;
 };
 
-/* What identifies one version of the settings file: a save (in place or by
- * rename, as most editors do) changes at least one of these. */
-struct cfg_key {
-    int exists;
-    dev_t dev;
-    ino_t ino;
-    off_t size;
-    long long mtime_s;
-    long mtime_ns;
-};
-
 struct hub {
     struct applog log;
     struct heartbeat hb;
@@ -97,18 +86,24 @@ struct hub {
     int summaries_suspended;   /* low disk: optional summaries not written */
     uint64_t events_1h, absent_1h, restarts_1h, watchdog_1h, suppressed_1h;
 
-    /* Posture tolerance settings (posture.conf), reloaded when the file
-     * changes or on SIGHUP. */
+    /* Posture settings (posture.conf), reloaded when the file changes or
+     * on SIGHUP. */
     const char *config_path;
     struct posture_params params;
     unsigned params_version;   /* successful loads so far */
-    struct cfg_key cfg_seen;   /* file identity at the last load attempt */
+    struct posture_file_id cfg_seen; /* file identity at the last load attempt */
 
-    /* Student-written fusion (fusion.c), run on the 1 Hz tick. */
+    /* Fusion state machine (fusion.c), run on the 1 Hz tick. */
     struct fusion_state fus;
     enum posture_state posture;
+    int64_t posture_since_ns;  /* when the current posture began */
     uint64_t posture_s[4];     /* seconds in each posture since start */
     int fusion_bad_logged;     /* an invalid state from fusion was logged */
+    int calib_request;         /* SIGUSR1 or an axis change: recalibrate next tick */
+    char calib_path[APPLOG_PATH_MAX + 16];  /* saved baseline, next to the log */
+    char status_path[IPC_PATH_MAX + 16];    /* <run_dir>/status, for posture_watch */
+    char status_tmp[IPC_PATH_MAX + 24];
+    int status_failed_logged;
 };
 
 static int epoll_add(int epfd, int fd, uint32_t tag)
@@ -410,25 +405,9 @@ static void run_checks(struct hub *h, int64_t now, int64_t start, int with_healt
     h->events_1h = h->absent_1h = h->restarts_1h = h->watchdog_1h = h->suppressed_1h = 0;
 }
 
-static void cfg_key_read(const char *path, struct cfg_key *k)
+static int same_value(double a, double b)
 {
-    struct stat st;
-
-    memset(k, 0, sizeof *k);
-    if (stat(path, &st) < 0)
-        return;
-    k->exists = 1;
-    k->dev = st.st_dev;
-    k->ino = st.st_ino;
-    k->size = st.st_size;
-    k->mtime_s = (long long)st.st_mtim.tv_sec;
-    k->mtime_ns = st.st_mtim.tv_nsec;
-}
-
-static int cfg_key_same(const struct cfg_key *a, const struct cfg_key *b)
-{
-    return a->exists == b->exists && a->dev == b->dev && a->ino == b->ino &&
-           a->size == b->size && a->mtime_s == b->mtime_s && a->mtime_ns == b->mtime_ns;
+    return (isnan(a) && isnan(b)) || a == b;
 }
 
 /* Logs every setting, split over as many CONFIG_VALUES records as needed. */
@@ -457,7 +436,13 @@ static void load_config(struct hub *h, const char *why)
     int err_no = errno;
     const char *keeping = h->params_version ? "previous" : "none";
 
-    cfg_key_read(h->config_path, &h->cfg_seen);
+    posture_file_id_read(h->config_path, &h->cfg_seen);
+    /* A new axis convention changes what the pitch means: the old
+     * baseline no longer applies. */
+    if (rc == 0 && h->params_version > 0 &&
+        (!same_value(np.imu_up_axis, h->params.imu_up_axis) ||
+         !same_value(np.imu_forward_axis, h->params.imu_forward_axis)))
+        h->calib_request = 1;
     if (rc == -1 && err_no == ENOENT) {
         applog_write(&h->log, "CONFIG_MISSING", "path=%s why=%s keeping=%s", h->config_path, why,
                      keeping);
@@ -487,14 +472,135 @@ static void load_config(struct hub *h, const char *why)
  * 1 Hz tick, so an edit takes effect within about a second). */
 static void check_config(struct hub *h)
 {
-    struct cfg_key now;
+    struct posture_file_id now;
 
-    cfg_key_read(h->config_path, &now);
-    if (!cfg_key_same(&now, &h->cfg_seen))
+    posture_file_id_read(h->config_path, &now);
+    if (!posture_file_id_same(&now, &h->cfg_seen))
         load_config(h, "file_changed");
 }
 
-/* Runs the student-written fusion for this tick and logs posture changes. */
+/* The saved baseline (<log dir>/calibration), so a hub restart doesn't
+ * need a new calibration. Written atomically (temp file, fsync, rename). */
+static void save_calibration(struct hub *h)
+{
+    char tmp[sizeof h->calib_path + 8];
+    FILE *f;
+    int ok;
+
+    snprintf(tmp, sizeof tmp, "%s.tmp", h->calib_path);
+    f = fopen(tmp, "w");
+    if (!f) {
+        applog_write(&h->log, "HUB_ERROR", "op=calibration_save path=%s errno=%d", tmp, errno);
+        return;
+    }
+    fprintf(f, "pitch_base_deg=%.6f\n", h->fus.base_pitch);
+    if (isnan(h->fus.base_cva))
+        fprintf(f, "cva_base_deg=none\n");
+    else
+        fprintf(f, "cva_base_deg=%.6f\n", h->fus.base_cva);
+    fprintf(f, "imu_up_axis=%g\nimu_forward_axis=%g\n", h->params.imu_up_axis,
+            h->params.imu_forward_axis);
+    ok = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    ok = fclose(f) == 0 && ok;
+    if (!ok || rename(tmp, h->calib_path) < 0) {
+        applog_write(&h->log, "HUB_ERROR", "op=calibration_save path=%s errno=%d", h->calib_path,
+                     errno);
+        (void)unlink(tmp);
+    }
+}
+
+/* Restores the saved baseline if it was taken with the current axes. */
+static void load_calibration(struct hub *h)
+{
+    FILE *f = fopen(h->calib_path, "r");
+    double pitch = NAN, cva = NAN, up = NAN, fwd = NAN;
+    char line[128];
+
+    if (!f) {
+        if (errno != ENOENT)
+            applog_write(&h->log, "HUB_ERROR", "op=calibration_load path=%s errno=%d",
+                         h->calib_path, errno);
+        return;
+    }
+    while (fgets(line, sizeof line, f)) {
+        double v;
+
+        if (sscanf(line, "pitch_base_deg=%lf", &v) == 1)
+            pitch = v;
+        else if (sscanf(line, "cva_base_deg=%lf", &v) == 1)
+            cva = v;
+        else if (sscanf(line, "imu_up_axis=%lf", &v) == 1)
+            up = v;
+        else if (sscanf(line, "imu_forward_axis=%lf", &v) == 1)
+            fwd = v;
+    }
+    fclose(f);
+    if (!isfinite(pitch) || !same_value(up, h->params.imu_up_axis) ||
+        !same_value(fwd, h->params.imu_forward_axis)) {
+        applog_write(&h->log, "CALIBRATION_IGNORED", "path=%s reason=%s", h->calib_path,
+                     !isfinite(pitch) ? "unreadable" : "axes_changed");
+        return;
+    }
+    fusion_restore(&h->fus, pitch, cva);
+    if (isnan(cva))
+        applog_write(&h->log, "CALIBRATION_RESTORED", "pitch_base_deg=%.2f cva_base_deg=none",
+                     pitch);
+    else
+        applog_write(&h->log, "CALIBRATION_RESTORED", "pitch_base_deg=%.2f cva_base_deg=%.2f",
+                     pitch, cva);
+}
+
+static void fmt_num(char *out, size_t cap, double v)
+{
+    if (isnan(v))
+        snprintf(out, cap, "none");
+    else
+        snprintf(out, cap, "%.2f", v);
+}
+
+/* <run_dir>/status, rewritten every tick for tools/posture_watch.py. It is
+ * in RAM (/run) and replaced whole, so it is never a growing log. */
+static void write_status(struct hub *h, int64_t now, enum hub_mode mode,
+                         const struct fusion_input *in, const struct fusion_output *out)
+{
+    char pd[24], cd[24], on[24], off[24], con[24], coff[24], pitch[24], cva[24];
+    FILE *f = fopen(h->status_tmp, "w");
+
+    if (!f) {
+        if (!h->status_failed_logged)
+            applog_write(&h->log, "HUB_ERROR", "op=status_write path=%s errno=%d",
+                         h->status_tmp, errno);
+        h->status_failed_logged = 1;
+        return;
+    }
+    fmt_num(pd, sizeof pd, out->pitch_dev);
+    fmt_num(cd, sizeof cd, out->cva_dev);
+    fmt_num(on, sizeof on, out->pitch_on);
+    fmt_num(off, sizeof off, out->pitch_off);
+    fmt_num(con, sizeof con, out->cva_on);
+    fmt_num(coff, sizeof coff, out->cva_off);
+    fmt_num(pitch, sizeof pitch, in->imu_usable && in->pitch_valid ? in->pitch_deg : NAN);
+    fmt_num(cva, sizeof cva, in->cam_usable ? in->cva_deg : NAN);
+    fprintf(f, "hub_pid=%ld\nmono_s=%.3f\nstate=%s\nsince_s=%lld\nmode=%s\nrule=%s\n"
+               "pitch_deg=%s\npitch_dev=%s\npitch_on=%s\npitch_off=%s\n"
+               "cva_deg=%s\ncva_dev=%s\ncva_on=%s\ncva_off=%s\nmotion_dps=%.1f\n"
+               "calibrated=%d\ncalibrating=%d\ncalib_done_s=%d\ncalib_total_s=%d\n"
+               "config_version=%u\nimu=%s\ncam=%s\nnote=%s\n",
+            (long)getpid(), (double)now / NS_PER_S, posture_state_name(h->posture),
+            (long long)((now - h->posture_since_ns) / NS_PER_S), hub_mode_name(mode), out->rule,
+            pitch, pd, on, off, cva, cd, con, coff, (double)in->motion_dps,
+            h->fus.calibrated, out->calibrating, out->calib_done_s, out->calib_total_s,
+            h->params_version, hub_source_why(&h->links[MSG_SRC_IMU].st, now),
+            hub_source_why(&h->links[MSG_SRC_CAM].st, now), out->note);
+    if (fclose(f) != 0 || rename(h->status_tmp, h->status_path) < 0) {
+        if (!h->status_failed_logged)
+            applog_write(&h->log, "HUB_ERROR", "op=status_write path=%s errno=%d",
+                         h->status_path, errno);
+        h->status_failed_logged = 1;
+    }
+}
+
+/* Runs the fusion state machine for this tick and logs posture changes. */
 static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
 {
     struct hub_link *imu = &h->links[MSG_SRC_IMU];
@@ -510,18 +616,33 @@ static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
     if (in.imu_usable) {
         in.pitch_valid = imu->last_imu.pitch_valid != 0;
         in.pitch_deg = imu->last_imu.pitch_deg;
+        in.motion_dps = imu->last_imu.motion_dps;
     }
     in.cam_usable = hub_source_fresh(&cam->st, now);
     if (in.cam_usable) {
         in.cva_deg = cam->last_cam.cva_deg;
         in.cva_confidence = cam->last_cam.confidence;
     }
+    in.cam_no_markers = cam->st.connected && cam->st.have_msg &&
+                        now - cam->st.last_rx_ns <= HUB_STALE_NS &&
+                        cam->st.status == SENSOR_NO_MARKERS;
+    in.calibrate_request = h->calib_request;
+    h->calib_request = 0;
     in.params = &h->params;
     in.params_version = h->params_version;
 
-    memset(&out, 0, sizeof out);
     fusion_step(&h->fus, &in, &out);
     out.note[sizeof out.note - 1] = '\0';
+    out.event_name[sizeof out.event_name - 1] = '\0';
+    out.event[sizeof out.event - 1] = '\0';
+    if (in.calibrate_request)
+        applog_write(&h->log, "CALIBRATION_START", "why=request");
+    if (out.event_name[0]) {
+        applog_write(&h->log, out.event_name, "%s", out.event);
+        (void)applog_sync(&h->log);
+    }
+    if (out.calib_changed)
+        save_calibration(h);
     p = out.state;
     if (p != POSTURE_UNKNOWN && p != POSTURE_GOOD && p != POSTURE_SLOUCH && p != POSTURE_AWAY) {
         if (!h->fusion_bad_logged)
@@ -530,9 +651,7 @@ static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
         p = POSTURE_UNKNOWN;
     }
     h->posture_s[h->posture]++;
-    if (p == h->posture)
-        return;
-    {
+    if (p != h->posture) {
         char pitch[16], cva[16];
 
         if (in.imu_usable && in.pitch_valid)
@@ -547,9 +666,11 @@ static void run_fusion(struct hub *h, int64_t now, enum hub_mode mode)
                      "config_version=%u note=%s", posture_state_name(h->posture),
                      posture_state_name(p), hub_mode_name(mode), pitch, cva, h->params_version,
                      out.note[0] ? out.note : "-");
+        h->posture = p;
+        h->posture_since_ns = now;
+        (void)applog_sync(&h->log); /* posture changes reach the disk at once */
     }
-    h->posture = p;
-    (void)applog_sync(&h->log); /* posture changes reach the disk at once */
+    write_status(h, now, mode, &in, &out);
 }
 
 static void on_tick(struct hub *h, int64_t now, int64_t start, int64_t *next_summary,
@@ -623,7 +744,8 @@ static int setup_timer_and_signals(struct hub *h)
     sigemptyset(&mask);
     sigaddset(&mask, SIGINT);
     sigaddset(&mask, SIGTERM);
-    sigaddset(&mask, SIGHUP); /* reload the settings file */
+    sigaddset(&mask, SIGHUP);  /* reload the settings file */
+    sigaddset(&mask, SIGUSR1); /* recalibrate (tools/posture_watch.py, key c) */
     if (sigprocmask(SIG_BLOCK, &mask, NULL) < 0)
         return -1;
     h->sfd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
@@ -649,6 +771,8 @@ static void close_all(struct hub *h)
         }
         l->fd = l->listen_fd = -1;
     }
+    if (h->status_path[0] && unlink(h->status_path) < 0 && errno != ENOENT)
+        fprintf(stderr, "hub: unlink %s: %s\n", h->status_path, strerror(errno));
     if (h->sfd >= 0)
         close(h->sfd);
     if (h->tfd >= 0)
@@ -793,6 +917,9 @@ int main(int argc, char **argv)
         else
             *slash = '\0';
     }
+    snprintf(h.calib_path, sizeof h.calib_path, "%s/calibration", h.log_dir);
+    snprintf(h.status_path, sizeof h.status_path, "%s/status", run_dir);
+    snprintf(h.status_tmp, sizeof h.status_tmp, "%s/status.tmp", run_dir);
 
     h.epfd = epoll_create1(EPOLL_CLOEXEC);
     if (h.epfd < 0 || setup_timer_and_signals(&h) < 0) {
@@ -824,6 +951,8 @@ int main(int argc, char **argv)
                  (long long)h.health_s, h.disk_warn_pct, h.thermal_warn_c, h.config_path);
     run_checks(&h, start, start, 0); /* a full disk or hot board shows up at boot */
     load_config(&h, "start");
+    load_calibration(&h);
+    h.posture_since_ns = start;
 
     while (!stop) {
         struct epoll_event evs[HUB_MAX_EVENTS];
@@ -862,6 +991,8 @@ int main(int argc, char **argv)
                     break;
                 if (si.ssi_signo == SIGHUP)
                     load_config(&h, "sighup");
+                else if (si.ssi_signo == SIGUSR1)
+                    h.calib_request = 1;
                 else
                     stop = 1;
                 break;

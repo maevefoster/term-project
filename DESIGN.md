@@ -102,6 +102,8 @@ We will implement both E and C from the menu mechanism given from the handout.
 - Build the replay harness: a tool that plays recorded sensor data back through our system, so we can test without sitting in front of the camera.
 - Generate test fixtures: make labeled sample data to test against.
 
+**Amendment (2026-12-06, team decision):** the paragraph below is the submitted M2 text. We since learned that generated code is allowed as long as we understand it and can change it ourselves, so Claude generated the complementary filter and the fusion state machine at Maeve's request (PROMPTLOG.md records this). Every value that is an open decision is a named setting in `posture.conf`, so we tune behavior without code changes. HSV detection and CVA remain Tiffany's to decide on.
+
 **Us:** We will write the posture logic ourselves. The HSV detection (code for finding colored stickers in each camera picture), the CVA computation (a formula that turns the two sticker positions into the head-forward angle), and the complementary filter (blending the gyro and "which way is down" readings into one tilt angle). The fusion state machine, which sets rules to decide Good, Slouch, Away, or Degraded from both sensors.
 
 ### Known issues in the submitted M2 text
@@ -211,7 +213,7 @@ Fixed-size structs with explicit padding, sizes checked at compile time. Same ma
 | Type | Sender | Rate | Contents |
 |---|---|---|---|
 | header (all) | | | version, type, `seq` (+1 per message sent or dropped), sender's `CLOCK_MONOTONIC` ns, status (`OK`/`ABSENT`/`NO_MARKERS`) |
-| `IMU_DATA` | imu_proc | 10 Hz | `pitch_deg`, `pitch_valid` (always 0 until the complementary filter exists); status `OK` or `ABSENT` |
+| `IMU_DATA` | imu_proc | 10 Hz | `pitch_deg`, `pitch_valid` (1 once the filter has a pitch), `motion_dps` (message version 4); status `OK` or `ABSENT` |
 | `CAM_DATA` | cam_proc | 5 Hz, independent of the camera frame rate (also while ABSENT; the first Pi run measured 4 Hz there because of a fixed 250 ms sleep, since fixed) | `cva_deg`, `confidence`, `cva_valid`, time of the frame behind them |
 | `EVENT` | both | as they happen | name `[A-Z0-9_]+` (< 32 bytes), key=value body (< 400 bytes; 200 in version 2, which truncated every `CAM_SUMMARY`) |
 
@@ -220,7 +222,7 @@ Fixed-size structs with explicit padding, sizes checked at compile time. Same ma
 - The no-marker status is named `NO_MARKERS` (resolves M2 known issue 2, which also used `NO_USER`).
 
 ### Freshness and mode
-- A source is usable if it is connected, its last data message is at most 2 s old, and it reports usable data: IMU status `OK` (pitch validity is not required until the filter exists); camera status `OK` with a valid CVA.
+- A source is usable if it is connected, its last data message is at most 2 s old, and it reports usable data: IMU status `OK` (fusion additionally checks `pitch_valid`); camera status `OK` with a valid CVA.
 - 2 s: M2 design value for the IMU; team decision to use the same for the camera.
 - Mode, evaluated each second: `OK` (both), `DEGRADED(cam-only)`, `DEGRADED(imu-only)`, `NO_SENSORS` (neither; no coaching or alerts — team decision, not in M2). A sensor process that is alive and reports `ABSENT` is not treated as crashed.
 
@@ -303,7 +305,7 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - **Fixed grid:** after an overrun the sampler does not shift its grid; a slot it is already 10 ms or more late for is skipped and counted as missed (reported with the next sample). A reconnect starts a fresh grid.
 - **Memory:** `mlockall(MCL_CURRENT | MCL_FUTURE)` before the sampler starts; if not permitted, the process runs unlocked (`mlock_errno` in `IMU_START`).
 - **No permission for SCHED_FIFO** (`EPERM`): the sampler runs under the default scheduler and `IMU_RT_FALLBACK wanted=fifo:80 got=other errno=` is logged. `IMU_START` reports `sched=fifo:80` or `sched=other`; `--sched other` forces the default scheduler for the comparison.
-- **Filter seam** (`imu_filter.c`, student-written, empty for now): called once per sample, in order, from the main thread with the measured time since the previous sample. `IMU_DATA` carries `pitch_valid=1` once the filter sets `valid`.
+- **Filter** (`imu_filter.c`, see "Complementary filter" below): called once per sample, in order, from the main thread with the measured time since the previous sample. `IMU_DATA` carries `pitch_valid=1` once the filter sets `valid`.
 
 ### Timing definitions (team decision, 2026-12-05)
 Shared by `rt_stats.c` (live) and `tools/jitter_stats.py` (benchmark files):
@@ -346,7 +348,7 @@ From the M2 failure table and storage section; buzzer alerts are not part of thi
 
 ## Filter workbench (record on the Pi, replay offline)
 
-Supports the student-written complementary filter: record real IMU motion once, then run `src/imu_proc/imu_filter.c` over the recording as often as needed, without the sensor. The workbench computes no angle of its own.
+Supports the complementary filter: record real IMU motion once, then run `src/imu_proc/imu_filter.c` over the recording as often as needed, without the sensor. The workbench computes no angle of its own.
 
 ### Recording (`imu_proc --record`)
 - `./build/imu_proc --record rec/NAME.csv [--record-secs N] [--record-label TEXT]`, by hand on the Pi with the service stopped (so only one program reads the sensor). `rec/` is ignored by git: recordings are the team's data.
@@ -364,45 +366,66 @@ Supports the student-written complementary filter: record real IMU motion once, 
 ### Fixtures
 `tools/make_imu_fixtures.py` writes SYNTHETIC recordings to `tests/fixtures/` (flat and still; a +10 °/s turn about Y with the accelerometer left unchanged, so gyro and accelerometer disagree on purpose; a 30 ms gap and a reconnect). They test the workbench, not posture. `tests/test_imu_replay.c` checks the parser and dt rule with a stand-in filter.
 
-## Posture tolerance settings and the fusion seam
+## Posture settings, complementary filter and fusion state machine
 
-What counts as good or bad posture is set by numbers in a text file, not in code, so the team can change them on the running Pi. The rule that uses them is the student-written fusion state machine (`src/hub/fusion.c`, Maeve), which Claude does not write (CLAUDE.md section 1).
+What counts as good or bad posture, and how the IMU filter behaves, is set by numbers in a text file, not in code, so the team can change them on the running Pi. The filter (`src/imu_proc/imu_filter.c`) and the fusion state machine (`src/hub/fusion.c`) were generated by Claude at Maeve's request on 2026-12-06 (see the AI-use amendment above and PROMPTLOG.md); both are commented step by step so we can change them by hand.
 
 ### The settings file (`/etc/posture/posture.conf`)
-- Shipped as `deploy/posture.conf`; `sudo make install` copies it only if `/etc/posture/posture.conf` doesn't exist yet, so live edits survive reinstalls.
-- One `name = value` per line, `#` comments. `unset` (or nothing) leaves a setting unset. Angles are degrees of deviation from the calibrated upright baseline, in the bad direction; times are seconds.
-- Checked by `src/hub/posture_params.c`: unknown names (typos), repeated names, non-numbers and values outside a setting's range are errors, and each "good again" angle must not be above its "bad" angle. A file with any error is rejected as a whole and the previous settings stay in force.
-- All angle thresholds start unset: the M2 design gives none (CLAUDE.md section 8). `slouch_dwell_s = 5` comes from the design's 5 s hysteresis.
+- Shipped as `deploy/posture.conf`; `sudo make install` copies it only if `/etc/posture/posture.conf` doesn't exist yet, so live edits survive reinstalls. Read by both hub and imu_proc (`src/common/posture_params.c`).
+- One `name = value` per line, `#` comments. `unset` (or nothing) leaves a setting unset. Axis settings take `+x -x +y -y +z -z`. Angles are degrees of deviation from the calibrated upright baseline, in the forward (bad) direction; times are seconds.
+- Checked on load: unknown names (typos), repeated names, values of the wrong kind or outside a setting's range are errors; each "good again" angle must not be above its "bad" angle, and the up and forward axes must differ. A file with any error is rejected as a whole and the previous settings stay in force.
+- Both processes check the file once a second and reload it when it was saved (hub also on `SIGHUP`). Log records: hub `CONFIG_LOADED` / `CONFIG_VALUES` / `CONFIG_CHANGED name=old->new` / `CONFIG_REJECTED reason=...` / `CONFIG_MISSING`; imu_proc `IMU_CONFIG result=loaded|rejected|missing`. Every `POSTURE` record carries the `config_version` in force.
+- Adding a setting: a field in `struct posture_params` and one row in `posture_param_defs[]`.
 
-| Setting | Range | Meaning (as used by fusion.c) |
+| Setting | Starting value | Meaning |
 |---|---|---|
-| `calib_hold_s` | 1-60 s | sitting upright this long sets the baseline |
-| `slouch_on_deg` / `slouch_off_deg` | 0-90° | pitch deviation that counts as bad / as good again (off ≤ on) |
-| `cva_on_deg` / `cva_off_deg` | 0-90° | camera CVA deviation, same idea |
-| `min_cva_confidence` | 0-1 | CVA readings below this are ignored |
-| `slouch_dwell_s` / `good_dwell_s` | 0-120 s | bad this long before SLOUCH / good this long before GOOD |
-| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | as above | stricter values in DEGRADED(imu-only) |
-| `cam_only_cva_on_deg`, `_off_deg`, `cam_only_slouch_dwell_s` | as above | stricter values in DEGRADED(cam-only) |
+| `imu_up_axis`, `imu_forward_axis` | unset (Phase B) | board axis pointing up when sitting upright / out of the chest |
+| `filter_tau_s` | 1 | filter time constant: how long the gyro is trusted |
+| `accel_reject_g` | 0.15 | skip the accelerometer correction while \|a\| is off 1 g by more |
+| `gyro_bias_s` | 2 | still this long at start-up measures the gyro bias |
+| `calib_hold_s`, `calib_still_deg` | 5, 3 | calibration: sit upright this long, pitch within this range |
+| `slouch_on_deg` / `slouch_off_deg` | 10 / 6 (provisional) | pitch deviation that counts as bad / as good again |
+| `cva_on_deg` / `cva_off_deg` | unset | CVA deviation, same idea (needs camera data) |
+| `min_cva_confidence` | unset | CVA readings below this confidence are ignored |
+| `slouch_dwell_s` / `good_dwell_s` | 5 (design) / 3 | bad this long before SLOUCH / good this long before GOOD |
+| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | 10, 6, 5 (provisional) | DEGRADED(imu-only); stricter values to be decided |
+| `cam_only_cva_on_deg`, `_off_deg`, `cam_only_slouch_dwell_s` | unset | DEGRADED(cam-only) |
+| `away_motion_dps`, `away_s` | unset (AWAY off) | no markers and IMU motion at least this large on this many ticks: AWAY |
+| `rezero_after_s` | 60 (design) | camera good while the IMU is off baseline this long: re-zero the IMU |
 
-Adding a setting: a field in `struct posture_params` and one row in `posture_param_defs[]` (`posture_params.c`); parsing, range checks, logging and reloads then cover it.
+"Provisional" thresholds exist only so live testing can start; they are replaced by values chosen from the Phase C data (CLAUDE.md section 8).
 
-### Live reload in hub
-- On every 1 Hz tick hub checks the file's identity (inode, size, modification time). When the file was saved, it is re-read: about a second after saving, the new values are in force. `SIGHUP` to hub forces a reload. The systemd unit and supervisor are unchanged.
-- Log records: `CONFIG_LOADED` and `CONFIG_VALUES` (all settings) at start-up, `CONFIG_CHANGED version=N changed=K name=old->new ...` on each successful reload, `CONFIG_REJECTED reason=...` (names the line) or `CONFIG_MISSING` otherwise, with `keeping=previous|none`. Every `POSTURE` record carries the `config_version` in force, so each test result can be tied to its settings.
+### Complementary filter (imu_proc, 100 Hz, main thread)
+Pitch = forward lean of the upper back in degrees, positive forward. Per sample, with the measured dt:
+1. **Gyro bias.** A still MPU-6050's gyro doesn't read 0 (A1: about -0.8, -2.6, -2.2 °/s, drifting about 0.2 °/s in 10 min). At start-up the filter waits for `gyro_bias_s` of stillness (every gyro axis within 3 °/s and \|a\| within 0.05 g of the first sample) and uses the mean as the bias; output is invalid (`measuring_bias`) until then. Afterwards any 20 s still stretch with less than 1° of accelerometer tilt change moves the bias halfway toward the new mean. The bias survives a reconnect.
+2. **Accelerometer tilt** = atan2(-a_forward, a_up): leaning forward moves gravity from the up axis onto the forward axis.
+3. **Gyro rate** = bias-corrected gyro about up × forward (the sideways axis); positive = tipping forward.
+4. **Blend:** pitch = k·(pitch + rate·dt) + (1-k)·tilt, k = τ/(τ+dt). The gyro gives smooth, quick response; the accelerometer pulls the estimate to the true tilt over about τ, so gyro errors can't accumulate. A leftover gyro error r settles as a constant pitch error r·τ, which is why the bias is removed first.
+5. **While accelerating** (\|a\| off 1 g by more than `accel_reject_g`) the accelerometer doesn't show tilt, so that sample uses the gyro only.
+6. **Restarts:** at dt = 0 (start, reconnect) or after a gap over 100 ms, pitch restarts from the accelerometer tilt.
 
-### Fusion seam (`src/hub/fusion.h`, `fusion.c`)
-- hub calls `fusion_step()` once per tick with: hub's sensor mode; `imu_usable` and `cam_usable` (connected, fresh within 2 s, status OK; camera with a valid CVA); the latest pitch and its `pitch_valid` flag; the latest CVA and confidence; the current settings and their version. Values of an unusable sensor are not passed.
-- It returns `GOOD`, `SLOUCH`, `AWAY` or `UNKNOWN` (no decision: not calibrated, settings unset, no usable sensor) plus an optional short note. Everything it needs to remember (baseline, timers, current state) lives in `struct fusion_state`, which the team defines.
-- hub logs `POSTURE from=... to=... mode=... pitch_deg=... cva_deg=... config_version=... note=...` on each change (synced to disk at once), and `HUB_SUMMARY` adds `posture=` and seconds spent in each posture since hub started (the design's upright/slouched durations). An out-of-range return is logged once as `FUSION_ERROR` and treated as UNKNOWN.
-- Until fusion.c is written it returns UNKNOWN with the note "fusion not written yet"; no alerts depend on it yet.
+`IMU_DATA` (message version 4) carries the pitch, `pitch_valid`, and `motion_dps` (peak bias-corrected gyro rate in the last 100 ms, for AWAY). imu_proc logs `IMU_FILTER state=ok|measuring_bias|axes_unset pitch_deg= accel_tilt_deg= bias_dps=...` on every state change and once a minute; its terminal line shows the pitch.
+
+### Fusion state machine (hub, 1 Hz)
+1. **Calibration.** With no baseline (or after a recalibration request: `SIGUSR1`, key `c` in `posture_watch.py`, or an axis setting change) the person sits upright: pitch must stay within `calib_still_deg` for `calib_hold_s` seconds, or the hold restarts. The mean pitch becomes the baseline; the mean CVA too if the camera saw markers for at least half of the hold. Logged as `CALIBRATED`; saved to `/var/lib/posture/calibration` and restored after a hub restart if the axis settings still match (`CALIBRATION_RESTORED` / `CALIBRATION_IGNORED`). State UNKNOWN meanwhile.
+2. **Deviations:** pitch_dev = pitch - baseline (positive forward); cva_dev = baseline CVA - CVA (positive = head forward, since the CVA shrinks as the head moves forward).
+3. **AWAY** (only with `away_motion_dps` and `away_s` set): the camera reports NO_MARKERS and the IMU motion reached `away_motion_dps` on `away_s` ticks since the markers went. AWAY ends when markers return or the camera disconnects. Alerts are suppressed in AWAY by construction (no SLOUCH).
+4. **Rule:** both sensors usable (camera with a CVA baseline and enough confidence): bad = pitch bad AND CVA bad (M2 design). One sensor: that sensor alone, with the stricter `imu_only_*` / `cam_only_*` settings. A needed setting unset: UNKNOWN, with a note naming it.
+5. **Dead band:** each sensor's bad flag turns on at deviation ≥ on, off at ≤ off, and keeps its value in between, so a posture near one threshold can't flicker.
+6. **Dwell:** bad for `slouch_dwell_s` consecutive ticks → SLOUCH; good for `good_dwell_s` consecutive ticks → GOOD.
+7. **IMU re-zero (M2 design):** both usable, camera good (cva_dev ≤ `cva_off_deg`) while pitch_dev ≥ `slouch_off_deg` for `rezero_after_s` ticks: the sensor has slipped, so the pitch baseline moves by pitch_dev (`IMU_REZERO delta_deg=...`).
+
+hub logs `POSTURE from= to= mode= pitch_deg= cva_deg= config_version= note=` on every change (synced at once) and adds seconds per posture to `HUB_SUMMARY`.
+
+### Console display instead of the buzzer (team decision, 2026-12-06)
+The buzzer is deferred (deviation from M2). The alert is the change to SLOUCH, logged as a `POSTURE` record and shown by `python3 tools/posture_watch.py`, which reads `/run/posture/status` (rewritten by hub every tick, in RAM, never a growing log) and shows the posture, its duration, pitch and CVA deviation against the thresholds in use, calibration progress and the reason; key `c` recalibrates, `q` quits. Alert latency is measured from the qualifying check to that `POSTURE` record.
 
 ### Posture workbench (offline, labeled REPLAY)
-Raw recordings first: `python3 tools/imu_segments.py REC.csv [--ref LABEL]` gives per-label means and SDs of the raw accelerometer (g) and gyro (deg/s) readings and how each accelerometer axis moved from a reference hold. It computes no angle; it is for Phase A (gyro bias and noise) and Phase B (which axis and sign is pitch), and works before the filter exists.
-
+Raw recordings first: `python3 tools/imu_segments.py REC.csv [--ref LABEL]` gives per-label means and SDs of the raw accelerometer (g) and gyro (°/s) readings and how each accelerometer axis moved from a reference hold. It computes no angle; it is for Phase A (gyro bias and noise) and Phase B (which axis and sign is pitch).
 1. `imu_proc --record` a session on the Pi (service stopped), typing labels as the person changes posture.
-2. `build/filter_replay REC.csv FILT.csv`: the student filter over the recording.
+2. `build/filter_replay --config posture.conf REC.csv FILT.csv`: the filter over the recording (adds `accel_tilt_deg`, `motion_dps` and the filter state per sample).
 3. `python3 tools/posture_eval.py pitch FILT.csv`: pitch p5/p50/p95 and drift per labeled hold, the evidence for choosing thresholds.
-4. `build/fusion_replay --config posture.conf [--set slouch_on_deg=10] FILT.csv FUS.csv`: the student fusion at a simulated 1 Hz tick, DEGRADED(imu-only) because recordings hold no camera data.
+4. `build/fusion_replay --config posture.conf [--set imu_only_slouch_on_deg=8] FILT.csv FUS.csv`: the fusion at a simulated 1 Hz tick, DEGRADED(imu-only) because recordings hold no camera data; calibration runs at the start, so sessions begin sitting upright.
 5. `python3 tools/posture_eval.py score FUS.csv`: confusion matrix per 1 s tick, detection and false-positive rates (denominators include UNKNOWN ticks).
 
 Label convention: the first word is the truth class, `GOOD`, `SLOUCH` or `AWAY`; any other first word (e.g. `IGNORE reach`) is not scored. The first 5 s after each label change are left out of both reports (`--skip`).

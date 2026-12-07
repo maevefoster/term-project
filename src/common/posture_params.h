@@ -1,25 +1,26 @@
-/* Posture tolerance settings: the numbers the fusion code (fusion.c,
- * student-written) uses to decide GOOD vs SLOUCH, read from a text file so
- * they can be changed on a running system without rebuilding.
+/* Posture settings: every number the filter (imu_proc) and the fusion
+ * state machine (hub) use that is a team decision rather than a fact,
+ * read from a text file so it can be changed on a running system without
+ * rebuilding. Both processes read the same file and reload it when saved.
  *
  * File format (/etc/posture/posture.conf by default), one setting per line:
  *
  *     # comment
  *     slouch_on_deg  = 12      # trailing comments are allowed
  *     slouch_off_deg = unset   # "unset" or nothing after '=' leaves it unset
+ *     imu_up_axis    = -y      # axis settings take +x -x +y -y +z -z
  *
  * Every name must be one of posture_param_defs[] (a misspelled name is an
- * error, not silently ignored), each at most once, each value a number
- * within that setting's range. A file with any error is rejected as a whole
- * and the previous settings stay in force; the error names the line.
+ * error, not silently ignored), each at most once, each value valid for
+ * its kind and within its range. A file with any error is rejected as a
+ * whole and the previous settings stay in force; the error names the line.
  *
  * Unset settings are NAN: posture_param_set(x) says whether one was given.
- * The M2 design gives no numeric thresholds (CLAUDE.md section 8), so all
- * start unset until the team chooses them from measurements.
+ * Axis settings are stored as +-1 (x), +-2 (y), +-3 (z).
  *
  * Adding a setting: add a field to struct posture_params, then one row to
- * posture_param_defs[] in posture_params.c (name, field, range, unit, help).
- * Nothing else needs to change; hub logs and reloads it automatically.
+ * posture_param_defs[] in posture_params.c (name, field, kind, range, unit,
+ * help). Parsing, range checks, logging and reloads then cover it.
  */
 #ifndef POSTURE_PARAMS_H
 #define POSTURE_PARAMS_H
@@ -31,12 +32,20 @@
 #define POSTURE_CONFIG_MAX     16384 /* bytes; a larger file is rejected */
 #define POSTURE_ERR_MAX        160
 
-/* Angles are deviations from the calibrated baseline in the "bad" direction,
- * in degrees; times in seconds. What exactly each one means is decided by
- * the fusion code that reads it (see DESIGN.md, "Posture tolerance
- * settings"). */
+/* Angles are deviations from the calibrated baseline in the "bad" (forward)
+ * direction, in degrees; times in seconds. DESIGN.md, "Posture settings",
+ * explains each one. */
 struct posture_params {
+    /* Complementary filter (imu_proc). */
+    double imu_up_axis;           /* board axis pointing up when sitting upright */
+    double imu_forward_axis;      /* board axis pointing forward (out of the chest) */
+    double filter_tau_s;          /* how long the gyro is trusted over the accelerometer */
+    double accel_reject_g;        /* | |a| - 1 g | above this: moving, skip accel correction */
+    double gyro_bias_s;           /* still for this long at start-up measures the gyro bias */
+
+    /* Calibration (hub). */
     double calib_hold_s;          /* sitting upright this long sets the baseline */
+    double calib_still_deg;       /* pitch must stay within this range during the hold */
 
     /* Both sensors usable. */
     double slouch_on_deg;         /* IMU pitch deviation that counts as bad */
@@ -56,12 +65,25 @@ struct posture_params {
     double cam_only_cva_on_deg;
     double cam_only_cva_off_deg;
     double cam_only_slouch_dwell_s;
+
+    /* AWAY: no markers and large IMU motion (design). Unset: AWAY is off. */
+    double away_motion_dps;       /* IMU motion at or above this counts as "large" */
+    double away_s;                /* ... for this long, with no markers, gives AWAY */
+
+    /* IMU re-zero from the camera (design: 60 s). */
+    double rezero_after_s;
+};
+
+enum posture_param_kind {
+    POSTURE_PARAM_NUMBER,
+    POSTURE_PARAM_AXIS, /* +x -x +y -y +z -z */
 };
 
 struct posture_param_def {
     const char *name;
     size_t offset;    /* of the double in struct posture_params */
-    double min, max;  /* allowed range, inclusive */
+    enum posture_param_kind kind;
+    double min, max;  /* allowed range, inclusive (numbers only) */
     const char *unit;
     const char *help;
 };
@@ -72,6 +94,17 @@ extern const size_t posture_param_count;
 static inline int posture_param_set(double v)
 {
     return !isnan(v);
+}
+
+/* Axis settings: index 0..2 (x, y, z) and sign +-1 of a stored axis code. */
+static inline int posture_axis_index(double code)
+{
+    return (int)fabs(code) - 1;
+}
+
+static inline int posture_axis_sign(double code)
+{
+    return code < 0 ? -1 : 1;
 }
 
 /* Value of setting i (index into posture_param_defs). */
@@ -90,6 +123,12 @@ int posture_params_parse(const char *text, size_t len, struct posture_params *ou
  * (err says why). *out is only written on success. */
 int posture_params_load(const char *path, struct posture_params *out, char *err, size_t err_cap);
 
+/* Applies one "name=value" (or "name=unset") on top of *p, for trying a
+ * value offline (--set). Same checks as the file; on error *p is unchanged
+ * and err says why. */
+int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
+                         size_t err_cap);
+
 /* Writes "name=value" pairs (unset ones as "name=unset") for settings
  * from index *next on, as many as fit in cap, and advances *next. Returns
  * the number written, so a caller can split them over several log records. */
@@ -100,13 +139,23 @@ size_t posture_params_format(const struct posture_params *p, size_t *next, char 
 size_t posture_params_diff(const struct posture_params *a, const struct posture_params *b,
                            char *buf, size_t cap);
 
-/* Applies one "name=value" (or "name=unset") on top of *p, for trying a
- * value offline (fusion_replay --set). Same checks as the file; on error *p
- * is unchanged and err says why. */
-int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
-                         size_t err_cap);
-
 /* Number of settings that are set. */
 size_t posture_params_count_set(const struct posture_params *p);
+
+/* The value of one setting as text: "12", "-y" or "unset". */
+void posture_param_text(size_t i, double v, char *out, size_t cap);
+
+/* What identifies one version of the settings file: a save (in place or by
+ * rename, as most editors do) changes at least one of these. Checked once
+ * a second by hub and imu_proc to reload after an edit. */
+struct posture_file_id {
+    int exists;
+    unsigned long long dev, ino;
+    long long size, mtime_s;
+    long mtime_ns;
+};
+
+void posture_file_id_read(const char *path, struct posture_file_id *id);
+int posture_file_id_same(const struct posture_file_id *a, const struct posture_file_id *b);
 
 #endif

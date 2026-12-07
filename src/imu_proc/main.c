@@ -6,7 +6,8 @@
  *   absent/retry handling, and pushes timestamped records into a lock-free
  *   ring. It never logs, prints, allocates or sends.
  * - This main thread, default scheduler: every 20 ms it drains the ring,
- *   feeds each sample to the (student-written) filter with the measured dt,
+ *   feeds each sample to the complementary filter (imu_filter.c) with the
+ *   measured dt,
  *   turns status records into EVENTs for hub, sends IMU_DATA at 10 Hz, keeps
  *   the timing statistics for IMU_SUMMARY, and sends the supervisor's
  *   heartbeat only while the sampler is still making progress.
@@ -43,6 +44,7 @@
 #include "ipc_client.h"
 #include "mpu6050.h"
 #include "msg.h"
+#include "posture_params.h"
 #include "procstat.h"
 #include "rt_stats.h"
 #include "sampler.h"
@@ -52,6 +54,8 @@
 #define IMU_DRAIN_NS    (20 * NS_PER_MS)  /* main thread wake-up */
 #define IMU_REPORT_NS   (100 * NS_PER_MS) /* console + IMU_DATA: 10 Hz */
 #define IMU_HEALTH_S    3600
+#define IMU_FILTER_LOG_S 60              /* IMU_FILTER status record */
+#define IMU_CONFIG_CHECK_NS NS_PER_S     /* settings file checked for edits */
 
 /* Placeholder until the team decides (CLAUDE.md section 8). */
 #ifndef IMU_SUMMARY_S
@@ -102,6 +106,14 @@ struct imu_ctx {
     int have_last;
     int64_t prev_sample_ns;  /* for the filter's dt; -1 after (re)connect */
     struct imu_filter filter;
+
+    /* posture.conf: the filter settings (axes, tau, ...), reloaded when saved. */
+    const char *config_path;
+    struct posture_params params;
+    unsigned params_version;
+    struct posture_file_id cfg_id;
+    char filter_why_logged[24]; /* filter state in the last IMU_FILTER record */
+    double motion_peak;         /* largest motion_dps since the last IMU_DATA */
 
     /* Current summary window. */
     int64_t window_start_ns;
@@ -264,6 +276,8 @@ static void handle_rec(struct imu_ctx *c, const struct imu_rec *r)
                           c->prev_sample_ns >= 0
                               ? (double)(r->done_ns - c->prev_sample_ns) / (double)NS_PER_S
                               : 0.0);
+        if (c->filter.motion_dps > c->motion_peak)
+            c->motion_peak = c->filter.motion_dps;
         c->prev_sample_ns = r->done_ns;
         c->last_sample_ns = r->done_ns;
         c->have_last = 1;
@@ -336,6 +350,8 @@ static void send_data(struct imu_ctx *c)
         m.pitch_valid = 1;
         m.pitch_deg = c->filter.pitch_deg;
     }
+    m.motion_dps = (float)c->motion_peak;
+    c->motion_peak = 0.0;
     ipc_send(&c->ipc, &m.h, sizeof m);
 }
 
@@ -345,6 +361,10 @@ static void show_console(const struct imu_ctx *c)
 {
     const char *end = "\033[K\r";
 
+    if (c->have_last && c->filter.valid)
+        printf("pitch %+6.1f deg  ", (double)c->filter.pitch_deg);
+    else if (c->have_last)
+        printf("pitch (%s)  ", c->filter.why);
     if (c->have_last)
         printf("accel[g] %+7.3f %+7.3f %+7.3f  gyro[dps] %+8.2f %+8.2f %+8.2f  temp %5.1fC%s",
                c->last.ax_g, c->last.ay_g, c->last.az_g,
@@ -352,6 +372,69 @@ static void show_console(const struct imu_ctx *c)
     else
         printf("IMU %s: no current reading%s", sensor_status_name(c->status), end);
     fflush(stdout);
+}
+
+static void axis_text(double code, char *out, size_t cap)
+{
+    if (!posture_param_set(code))
+        snprintf(out, cap, "unset");
+    else
+        snprintf(out, cap, "%c%c", code < 0 ? '-' : '+', "xyz"[posture_axis_index(code)]);
+}
+
+/* (Re)reads posture.conf and passes the filter settings on. A missing or
+ * invalid file keeps the settings in force (built-in defaults at first). */
+static void load_config(struct imu_ctx *c, const char *why)
+{
+    struct posture_params np;
+    struct imu_filter_cfg cfg;
+    char err[POSTURE_ERR_MAX], up[8], fwd[8];
+    int rc = posture_params_load(c->config_path, &np, err, sizeof err);
+    int err_no = errno;
+    const char *keeping = c->params_version ? "previous" : "defaults";
+
+    posture_file_id_read(c->config_path, &c->cfg_id);
+    if (rc == -1 && err_no == ENOENT) {
+        ipc_event(&c->ipc, "IMU_CONFIG", "result=missing path=%s why=%s keeping=%s",
+                  c->config_path, why, keeping);
+        return;
+    }
+    if (rc < 0) {
+        ipc_event(&c->ipc, "IMU_CONFIG", "result=rejected path=%s why=%s keeping=%s reason=%s",
+                  c->config_path, why, keeping, err);
+        return;
+    }
+    c->params = np;
+    c->params_version++;
+    imu_filter_cfg_from_params(&cfg, &c->params);
+    imu_filter_configure(&c->filter, &cfg);
+    axis_text(cfg.up_code, up, sizeof up);
+    axis_text(cfg.fwd_code, fwd, sizeof fwd);
+    ipc_event(&c->ipc, "IMU_CONFIG",
+              "result=loaded path=%s why=%s version=%u up_axis=%s forward_axis=%s tau_s=%g "
+              "accel_reject_g=%g gyro_bias_s=%g", c->config_path, why, c->params_version, up,
+              fwd, cfg.tau_s, cfg.reject_g, cfg.bias_s);
+}
+
+/* Filter status: on every change of state and once a minute. */
+static void log_filter(struct imu_ctx *c)
+{
+    const struct imu_filter *f = &c->filter;
+    char pitch[16], tilt[16];
+
+    if (f->valid)
+        snprintf(pitch, sizeof pitch, "%.1f", (double)f->pitch_deg);
+    else
+        snprintf(pitch, sizeof pitch, "none");
+    if (isnan(f->accel_tilt_deg))
+        snprintf(tilt, sizeof tilt, "none");
+    else
+        snprintf(tilt, sizeof tilt, "%.1f", f->accel_tilt_deg);
+    ipc_event(&c->ipc, "IMU_FILTER",
+              "state=%s pitch_deg=%s accel_tilt_deg=%s bias_ready=%d bias_dps=%.2f,%.2f,%.2f "
+              "bias_updates=%u config_version=%u", f->why, pitch, tilt, f->bias_ready,
+              f->bias[0], f->bias[1], f->bias[2], f->bias_updates, c->params_version);
+    snprintf(c->filter_why_logged, sizeof c->filter_why_logged, "%s", f->why);
 }
 
 static double ns_ms(int64_t ns)
@@ -449,8 +532,8 @@ static void usage(const char *argv0)
     fprintf(stderr,
             "usage: %s [--dev PATH] [--run-dir DIR] [--sched fifo|other]\n"
             "          [--bench FILE [--bench-secs N] [--bench-label TEXT]]\n"
-            "          [--record FILE [--record-secs N] [--record-label TEXT]]\n"
-            "  --dev PATH           I2C bus device (default %s)\n"
+            "          [--record FILE [--record-secs N] [--record-label TEXT]] [--config PATH]\n"
+            "  --dev PATH         I2C bus device (default %s)\n"
             "  --run-dir DIR        hub socket directory (default %s)\n"
             "  --sched fifo|other   sampler scheduling (default fifo, priority %d)\n"
             "  --bench FILE         record every wake-up's timestamps, written as CSV at exit\n"
@@ -459,7 +542,9 @@ static void usage(const char *argv0)
             "  --record FILE        write every sample (time, raw counts) for filter_replay;\n"
             "                       lines typed on the terminal are stored as labels\n"
             "  --record-secs N      stop recording (and exit) after N seconds\n"
-            "  --record-label TEXT  label stored in the recording's header\n",
+            "  --record-label TEXT  label stored in the recording's header\n"
+            "  --config PATH        filter settings (axes, filter_tau_s, ...), reloaded when\n"
+            "                       saved (default " POSTURE_CONFIG_DEFAULT ")\n",
             argv0, IMU_DEFAULT_DEV, IPC_DEFAULT_RUN_DIR, SAMPLER_RT_PRIORITY);
 }
 
@@ -475,6 +560,7 @@ int main(int argc, char **argv)
         { "record", required_argument, NULL, 'o' },
         { "record-secs", required_argument, NULL, 'e' },
         { "record-label", required_argument, NULL, 'm' },
+        { "config", required_argument, NULL, 'c' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -483,7 +569,7 @@ int main(int argc, char **argv)
     struct heartbeat hb;
     const char *run_dir = IPC_DEFAULT_RUN_DIR;
     int want_fifo = 1;
-    int64_t start, next_report, next_summary, next_health;
+    int64_t start, next_report, next_summary, next_health, next_filter_log, next_config_check;
     uint64_t hb_loops = 0;
     char sched[32];
     int mlock_errno = 0;
@@ -494,10 +580,17 @@ int main(int argc, char **argv)
     c.dev_path = IMU_DEFAULT_DEV;
     c.status = SENSOR_ABSENT;
     c.prev_sample_ns = -1;
-    imu_filter_init(&c.filter);
+    c.config_path = POSTURE_CONFIG_DEFAULT;
+    posture_params_clear(&c.params);
+    {
+        struct imu_filter_cfg cfg; /* defaults until posture.conf is read */
+
+        imu_filter_cfg_from_params(&cfg, &c.params);
+        imu_filter_init(&c.filter, &cfg);
+    }
     rt_stats_window(&c.rt);
 
-    while ((opt = getopt_long(argc, argv, "d:r:s:b:n:L:o:e:m:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:r:s:b:n:L:o:e:m:c:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'd':
             c.dev_path = optarg;
@@ -540,6 +633,9 @@ int main(int argc, char **argv)
             break;
         case 'm':
             c.rec.label = optarg;
+            break;
+        case 'c':
+            c.config_path = optarg;
             break;
         case 'h':
             usage(argv[0]);
@@ -619,6 +715,10 @@ int main(int argc, char **argv)
     if (want_fifo && smp.policy != SCHED_FIFO)
         ipc_event(&c.ipc, "IMU_RT_FALLBACK", "wanted=fifo:%d got=other errno=%d",
                   SAMPLER_RT_PRIORITY, smp.rt_errno);
+    load_config(&c, "start");
+    log_filter(&c);
+    next_filter_log = start + IMU_FILTER_LOG_S * NS_PER_S;
+    next_config_check = start + IMU_CONFIG_CHECK_NS;
 
     while (!g_stop && !c.fatal) {
         int64_t now;
@@ -627,6 +727,21 @@ int main(int argc, char **argv)
         sleep_ns(IMU_DRAIN_NS);
         drain(&c);
         now = mono_ns();
+
+        if (now >= next_config_check) {
+            struct posture_file_id id;
+
+            posture_file_id_read(c.config_path, &id);
+            if (!posture_file_id_same(&id, &c.cfg_id))
+                load_config(&c, "file_changed");
+            next_config_check = next_deadline(next_config_check, now, IMU_CONFIG_CHECK_NS);
+        }
+        /* Every change of filter state (e.g. measuring_bias -> ok), and
+         * once a minute. */
+        if (strcmp(c.filter.why, c.filter_why_logged) != 0 || now >= next_filter_log) {
+            log_filter(&c);
+            next_filter_log = now + IMU_FILTER_LOG_S * NS_PER_S;
+        }
 
         if (now >= next_report) {
             send_data(&c);

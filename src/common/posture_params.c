@@ -1,32 +1,45 @@
 #include "posture_params.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define LINE_MAX_LEN 255
 
-#define DEF(field, lo, hi, unit, help) \
-    { #field, offsetof(struct posture_params, field), (lo), (hi), (unit), (help) }
+#define NUM(field, lo, hi, unit, help) \
+    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_NUMBER, (lo), (hi), (unit), (help) }
+#define AXIS(field, help) \
+    { #field, offsetof(struct posture_params, field), POSTURE_PARAM_AXIS, -3, 3, "", (help) }
 
-/* The settings hub knows. Ranges only catch typos (a 900 instead of 9.0);
- * choosing values is a team decision recorded in DESIGN.md. */
+/* The settings both processes know. Ranges only catch typos (a 900 instead
+ * of 9.0); choosing values is a team decision recorded in DESIGN.md. */
 const struct posture_param_def posture_param_defs[] = {
-    DEF(calib_hold_s, 1, 60, "s", "sitting upright this long sets the baseline"),
-    DEF(slouch_on_deg, 0, 90, "deg", "pitch deviation that counts as bad"),
-    DEF(slouch_off_deg, 0, 90, "deg", "pitch deviation that counts as good again"),
-    DEF(cva_on_deg, 0, 90, "deg", "CVA deviation that counts as bad"),
-    DEF(cva_off_deg, 0, 90, "deg", "CVA deviation that counts as good again"),
-    DEF(min_cva_confidence, 0, 1, "", "CVA readings below this confidence are ignored"),
-    DEF(slouch_dwell_s, 0, 120, "s", "bad for this long before SLOUCH"),
-    DEF(good_dwell_s, 0, 120, "s", "good for this long before GOOD again"),
-    DEF(imu_only_slouch_on_deg, 0, 90, "deg", "IMU-only: pitch deviation that counts as bad"),
-    DEF(imu_only_slouch_off_deg, 0, 90, "deg", "IMU-only: pitch deviation good again"),
-    DEF(imu_only_slouch_dwell_s, 0, 120, "s", "IMU-only: bad for this long before SLOUCH"),
-    DEF(cam_only_cva_on_deg, 0, 90, "deg", "camera-only: CVA deviation that counts as bad"),
-    DEF(cam_only_cva_off_deg, 0, 90, "deg", "camera-only: CVA deviation good again"),
-    DEF(cam_only_slouch_dwell_s, 0, 120, "s", "camera-only: bad for this long before SLOUCH"),
+    AXIS(imu_up_axis, "board axis pointing up when sitting upright"),
+    AXIS(imu_forward_axis, "board axis pointing forward, out of the chest"),
+    NUM(filter_tau_s, 0.05, 30, "s", "filter time constant: gyro trusted this long"),
+    NUM(accel_reject_g, 0.01, 1, "g", "skip accel correction when |a| is off 1 g by more"),
+    NUM(gyro_bias_s, 0.5, 60, "s", "still this long to measure the gyro bias"),
+    NUM(calib_hold_s, 1, 60, "s", "sitting upright this long sets the baseline"),
+    NUM(calib_still_deg, 0.5, 30, "deg", "pitch range allowed during the calibration hold"),
+    NUM(slouch_on_deg, 0, 90, "deg", "pitch deviation that counts as bad"),
+    NUM(slouch_off_deg, 0, 90, "deg", "pitch deviation that counts as good again"),
+    NUM(cva_on_deg, 0, 90, "deg", "CVA deviation that counts as bad"),
+    NUM(cva_off_deg, 0, 90, "deg", "CVA deviation that counts as good again"),
+    NUM(min_cva_confidence, 0, 1, "", "CVA readings below this confidence are ignored"),
+    NUM(slouch_dwell_s, 0, 120, "s", "bad for this long before SLOUCH"),
+    NUM(good_dwell_s, 0, 120, "s", "good for this long before GOOD again"),
+    NUM(imu_only_slouch_on_deg, 0, 90, "deg", "IMU-only: pitch deviation that counts as bad"),
+    NUM(imu_only_slouch_off_deg, 0, 90, "deg", "IMU-only: pitch deviation good again"),
+    NUM(imu_only_slouch_dwell_s, 0, 120, "s", "IMU-only: bad for this long before SLOUCH"),
+    NUM(cam_only_cva_on_deg, 0, 90, "deg", "camera-only: CVA deviation that counts as bad"),
+    NUM(cam_only_cva_off_deg, 0, 90, "deg", "camera-only: CVA deviation good again"),
+    NUM(cam_only_slouch_dwell_s, 0, 120, "s", "camera-only: bad for this long before SLOUCH"),
+    NUM(away_motion_dps, 0, 2000, "deg/s", "IMU motion that counts as large (AWAY)"),
+    NUM(away_s, 1, 600, "s", "no markers and large motion this long gives AWAY"),
+    NUM(rezero_after_s, 1, 3600, "s", "camera good, IMU off baseline this long: re-zero"),
 };
 const size_t posture_param_count = sizeof posture_param_defs / sizeof posture_param_defs[0];
 
@@ -67,6 +80,16 @@ void posture_params_clear(struct posture_params *p)
         *field(p, i) = NAN;
 }
 
+void posture_param_text(size_t i, double v, char *out, size_t cap)
+{
+    if (!posture_param_set(v))
+        snprintf(out, cap, "unset");
+    else if (posture_param_defs[i].kind == POSTURE_PARAM_AXIS)
+        snprintf(out, cap, "%c%c", v < 0 ? '-' : '+', "xyz"[posture_axis_index(v)]);
+    else
+        snprintf(out, cap, "%g", v);
+}
+
 static char *trim(char *s)
 {
     char *end;
@@ -77,6 +100,23 @@ static char *trim(char *s)
     while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
         *--end = '\0';
     return s;
+}
+
+/* "+x", "-y", "z" (= "+z"), any case -> +-1, +-2, +-3; 0 if not an axis. */
+static int parse_axis(const char *s)
+{
+    int sign = 1;
+
+    if (*s == '+' || *s == '-')
+        sign = *s++ == '-' ? -1 : 1;
+    if (s[0] == '\0' || s[1] != '\0')
+        return 0;
+    switch (tolower((unsigned char)s[0])) {
+    case 'x': return sign * 1;
+    case 'y': return sign * 2;
+    case 'z': return sign * 3;
+    default:  return 0;
+    }
 }
 
 /* Parses one line (already without its '\n'). */
@@ -115,6 +155,17 @@ static int parse_line(char *line, long lineno, struct posture_params *p, int *se
         *field(p, (size_t)i) = NAN;
         return 0;
     }
+    if (posture_param_defs[i].kind == POSTURE_PARAM_AXIS) {
+        int code = parse_axis(val);
+
+        if (code == 0) {
+            snprintf(err, err_cap, "line %ld: '%s' value '%.20s' is not an axis (+x -x +y -y +z -z)",
+                     lineno, posture_param_defs[i].name, val);
+            return -1;
+        }
+        *field(p, (size_t)i) = code;
+        return 0;
+    }
     errno = 0;
     v = strtod(val, &end);
     if (end == val || *end != '\0' || errno == ERANGE || !isfinite(v)) {
@@ -143,6 +194,12 @@ static int check_pairs(const struct posture_params *p, char *err, size_t err_cap
                      pairs[k].on, on);
             return -1;
         }
+    }
+    /* Up and forward must be two different board axes. */
+    if (posture_param_set(p->imu_up_axis) && posture_param_set(p->imu_forward_axis) &&
+        posture_axis_index(p->imu_up_axis) == posture_axis_index(p->imu_forward_axis)) {
+        snprintf(err, err_cap, "imu_up_axis and imu_forward_axis must be different axes");
+        return -1;
     }
     return 0;
 }
@@ -214,25 +271,38 @@ int posture_params_load(const char *path, struct posture_params *out, char *err,
     return 0;
 }
 
-static void value_text(double v, char *out, size_t cap)
+int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
+                         size_t err_cap)
 {
-    if (posture_param_set(v))
-        snprintf(out, cap, "%g", v);
-    else
-        snprintf(out, cap, "unset");
+    int seen[sizeof posture_param_defs / sizeof posture_param_defs[0]];
+    struct posture_params tmp = *p;
+    char line[LINE_MAX_LEN + 1];
+    size_t n = strlen(assignment);
+
+    memset(seen, 0, sizeof seen);
+    if (n > LINE_MAX_LEN || !strchr(assignment, '=')) {
+        snprintf(err, err_cap, "expected name=value, got '%.40s'", assignment);
+        return -1;
+    }
+    memcpy(line, assignment, n + 1);
+    if (parse_line(line, 1, &tmp, seen, err, err_cap) < 0 || check_pairs(&tmp, err, err_cap) < 0)
+        return -1;
+    *p = tmp;
+    return 0;
 }
 
 /* Appends " piece" (no space first) if it fits; otherwise leaves buf as is. */
 static int append(char *buf, size_t cap, size_t *len, const char *piece)
 {
-    size_t n = strlen(piece) + (*len ? 1 : 0);
+    size_t plen = strlen(piece);
+    size_t n = plen + (*len ? 1 : 0);
 
     if (*len + n + 1 > cap)
         return -1;
     if (*len)
         buf[(*len)++] = ' ';
-    memcpy(buf + *len, piece, strlen(piece) + 1);
-    *len += strlen(piece);
+    memcpy(buf + *len, piece, plen + 1);
+    *len += plen;
     return 0;
 }
 
@@ -245,7 +315,7 @@ size_t posture_params_format(const struct posture_params *p, size_t *next, char 
     while (*next < posture_param_count) {
         char v[24], piece[80];
 
-        value_text(posture_param_get(p, *next), v, sizeof v);
+        posture_param_text(*next, posture_param_get(p, *next), v, sizeof v);
         snprintf(piece, sizeof piece, "%s=%s", posture_param_defs[*next].name, v);
         if (append(buf, cap, &len, piece) < 0)
             break;
@@ -277,8 +347,8 @@ size_t posture_params_diff(const struct posture_params *a, const struct posture_
         count++;
         if (full)
             continue;
-        value_text(va, ta, sizeof ta);
-        value_text(vb, tb, sizeof tb);
+        posture_param_text(i, va, ta, sizeof ta);
+        posture_param_text(i, vb, tb, sizeof tb);
         snprintf(piece, sizeof piece, "%s=%s->%s", posture_param_defs[i].name, ta, tb);
         if (append(buf, cap, &len, piece) < 0)
             full = 1;
@@ -295,22 +365,23 @@ size_t posture_params_count_set(const struct posture_params *p)
     return n;
 }
 
-int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
-                         size_t err_cap)
+void posture_file_id_read(const char *path, struct posture_file_id *id)
 {
-    int seen[sizeof posture_param_defs / sizeof posture_param_defs[0]];
-    struct posture_params tmp = *p;
-    char line[LINE_MAX_LEN + 1];
-    size_t n = strlen(assignment);
+    struct stat st;
 
-    memset(seen, 0, sizeof seen);
-    if (n > LINE_MAX_LEN || !strchr(assignment, '=')) {
-        snprintf(err, err_cap, "expected name=value, got '%.40s'", assignment);
-        return -1;
-    }
-    memcpy(line, assignment, n + 1);
-    if (parse_line(line, 1, &tmp, seen, err, err_cap) < 0 || check_pairs(&tmp, err, err_cap) < 0)
-        return -1;
-    *p = tmp;
-    return 0;
+    memset(id, 0, sizeof *id);
+    if (stat(path, &st) < 0)
+        return;
+    id->exists = 1;
+    id->dev = (unsigned long long)st.st_dev;
+    id->ino = (unsigned long long)st.st_ino;
+    id->size = (long long)st.st_size;
+    id->mtime_s = (long long)st.st_mtim.tv_sec;
+    id->mtime_ns = (long)st.st_mtim.tv_nsec;
+}
+
+int posture_file_id_same(const struct posture_file_id *a, const struct posture_file_id *b)
+{
+    return a->exists == b->exists && a->dev == b->dev && a->ino == b->ino &&
+           a->size == b->size && a->mtime_s == b->mtime_s && a->mtime_ns == b->mtime_ns;
 }

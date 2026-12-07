@@ -1,6 +1,6 @@
-/* fusion_replay: runs the student-written fusion state machine
- * (src/hub/fusion.c, the same file hub uses live) over a recorded session,
- * offline, with any settings file. Part of the posture workbench.
+/* fusion_replay: runs the fusion state machine (src/hub/fusion.c, the same
+ * file hub uses live) over a recorded session, offline, with any settings
+ * file. Part of the posture workbench.
  *
  * Usage:
  *   fusion_replay --config posture.conf [--set name=value ...] FILTERED.csv [OUT.csv]
@@ -8,20 +8,24 @@
  * FILTERED.csv is filter_replay's output (an imu_proc --record recording
  * run through imu_filter.c). Hub's 1 Hz tick is simulated: every second the
  * latest sample is handed to fusion_step() the way hub hands it the latest
- * IMU_DATA, and the IMU counts as unusable when its latest sample is more
- * than 2 s old (a gap in the recording). Recordings hold no camera data, so
- * the camera is always unusable: these are DEGRADED(imu-only) replays.
+ * IMU_DATA (motion = the peak motion since the previous tick), and the IMU
+ * counts as unusable when its latest sample is more than 2 s old (a gap in
+ * the recording). Recordings hold no camera data, so the camera is always
+ * unusable: these are DEGRADED(imu-only) replays, and AWAY can't occur.
+ * Calibration runs at the start of the recording, as it would live, so
+ * sessions should begin sitting upright.
  *
  * --set overrides one setting (repeatable), so values can be compared on
  * the same recording without editing the file, e.g.
- *   for v in 8 10 12; do fusion_replay --config c.conf --set slouch_on_deg=$v in.csv out_$v.csv; done
+ *   for v in 8 10 12; do fusion_replay --config c.conf --set imu_only_slouch_on_deg=$v in.csv out_$v.csv; done
  *
  * Output: one row per tick, a REPLAY header comment first:
- *   t_s,mode,imu_usable,pitch_valid,pitch_deg,state,label,note
+ *   t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,state,label,event,note
  * Score it against the labels with tools/posture_eval.py score.
  */
 #include <errno.h>
 #include <getopt.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,19 +37,22 @@
 
 #define LINE_MAX_LEN 1024
 #define MAX_SETS     32
+#define NFIELDS      14
 
 struct sample {
     double t_s;
     int valid;
     double pitch_deg;
+    double motion_dps;
     char label[256];
 };
 
 /* Parses one filter_replay data row:
- * t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,label */
+ * t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,
+ * accel_tilt_deg,motion_dps,state,label */
 static int parse_row(char *line, struct sample *s)
 {
-    char *field[11];
+    char *field[NFIELDS];
     char *p = line, *end;
     size_t len = strlen(line);
     int n = 0;
@@ -53,11 +60,11 @@ static int parse_row(char *line, struct sample *s)
     while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
         line[--len] = '\0';
     field[n++] = p;
-    while (n < 11 && (p = strchr(p, ',')) != NULL) {
+    while (n < NFIELDS && (p = strchr(p, ',')) != NULL) {
         *p++ = '\0';
         field[n++] = p;
     }
-    if (n != 11)
+    if (n != NFIELDS)
         return -1;
     s->t_s = strtod(field[0], &end);
     if (end == field[0])
@@ -69,16 +76,27 @@ static int parse_row(char *line, struct sample *s)
         if (end == field[9])
             return -1;
     }
-    len = strlen(field[10]); /* long labels are cut to fit */
+    s->motion_dps = strtod(field[11], &end);
+    if (end == field[11])
+        s->motion_dps = 0.0;
+    len = strlen(field[13]); /* long labels are cut to fit */
     if (len > sizeof s->label - 1)
         len = sizeof s->label - 1;
-    memcpy(s->label, field[10], len);
+    memcpy(s->label, field[13], len);
     s->label[len] = 0;
     return 0;
 }
 
+static void clean(char *s)
+{
+    for (; *s; s++)
+        if (*s == ',' || *s == '\n')
+            *s = ';';
+}
+
 static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_params *params,
-                     double tick_s, const struct sample *last, int have_last, double *state_s)
+                     double tick_s, const struct sample *last, int have_last, double motion,
+                     double *state_s)
 {
     struct fusion_input in;
     struct fusion_output o;
@@ -92,23 +110,29 @@ static void run_tick(FILE *out, struct fusion_state *fs, const struct posture_pa
     if (imu_usable) {
         in.pitch_valid = last->valid;
         in.pitch_deg = (float)last->pitch_deg;
+        in.motion_dps = (float)motion;
     }
     in.params = params;
     in.params_version = 1;
-    memset(&o, 0, sizeof o);
     fusion_step(fs, &in, &o);
     o.note[sizeof o.note - 1] = '\0';
+    o.event[sizeof o.event - 1] = '\0';
+    o.event_name[sizeof o.event_name - 1] = '\0';
     st = o.state;
     if (st != POSTURE_GOOD && st != POSTURE_SLOUCH && st != POSTURE_AWAY)
         st = POSTURE_UNKNOWN;
     state_s[st] += 1.0;
-    for (char *c = o.note; *c; c++)
-        if (*c == ',' || *c == '\n')
-            *c = ';';
-    fprintf(out, "%.3f,%s,%d,%d,", tick_s, hub_mode_name(in.mode), imu_usable, in.pitch_valid);
+    clean(o.note);
+    clean(o.event);
+    fprintf(out, "%.3f,%s,%s,%d,%d,", tick_s, hub_mode_name(in.mode), o.rule, imu_usable,
+            in.pitch_valid);
     if (imu_usable && in.pitch_valid)
         fprintf(out, "%.3f", (double)in.pitch_deg);
-    fprintf(out, ",%s,%s,%s\n", posture_state_name(st), have_last ? last->label : "", o.note);
+    fputc(',', out);
+    if (!isnan(o.pitch_dev))
+        fprintf(out, "%.3f", o.pitch_dev);
+    fprintf(out, ",%s,%s,%s%s%s,%s\n", posture_state_name(st), have_last ? last->label : "",
+            o.event_name, o.event_name[0] ? " " : "", o.event, o.note);
 }
 
 static void usage(const char *argv0)
@@ -130,7 +154,7 @@ int main(int argc, char **argv)
     struct fusion_state fs;
     struct sample cur, last = { 0 };
     char line[LINE_MAX_LEN], err[POSTURE_ERR_MAX];
-    double next_tick = 0.0, state_s[4] = { 0 };
+    double next_tick = 0.0, state_s[4] = { 0 }, motion = 0.0;
     int nsets = 0, have_last = 0, have_t0 = 0, opt;
     long bad = 0;
     FILE *in, *out = stdout;
@@ -192,7 +216,7 @@ int main(int argc, char **argv)
         while (next < posture_param_count && posture_params_format(&params, &next, buf, sizeof buf))
             fprintf(out, "# settings %s\n", buf);
     }
-    fprintf(out, "t_s,mode,imu_usable,pitch_valid,pitch_deg,state,label,note\n");
+    fprintf(out, "t_s,mode,rule,imu_usable,pitch_valid,pitch_deg,pitch_dev,state,label,event,note\n");
 
     while (fgets(line, sizeof line, in)) {
         if (line[0] == '#' || strncmp(line, "t_s,", 4) == 0)
@@ -207,14 +231,17 @@ int main(int argc, char **argv)
         }
         /* Ticks that fall before this sample see the previous one. */
         while (cur.t_s > next_tick) {
-            run_tick(out, &fs, &params, next_tick, &last, have_last, state_s);
+            run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s);
+            motion = 0.0;
             next_tick += 1.0;
         }
         last = cur;
         have_last = 1;
+        if (cur.motion_dps > motion)
+            motion = cur.motion_dps;
     }
     if (have_last && last.t_s >= next_tick - 1e-9)
-        run_tick(out, &fs, &params, next_tick, &last, have_last, state_s);
+        run_tick(out, &fs, &params, next_tick, &last, have_last, motion, state_s);
     fclose(in);
     if (out != stdout && fclose(out) != 0) {
         fprintf(stderr, "fusion_replay: writing %s: %s\n", argv[optind + 1], strerror(errno));

@@ -93,6 +93,12 @@ static void test_imu(void)
     EXPECT(&m, sizeof m, MSG_SRC_IMU, "pitch");
     m.pitch_deg = 12.5f;
     EXPECT(&m, sizeof m, MSG_SRC_IMU, NULL);
+    m.motion_dps = -1.0f;
+    EXPECT(&m, sizeof m, MSG_SRC_IMU, "motion");
+    m.motion_dps = NAN;
+    EXPECT(&m, sizeof m, MSG_SRC_IMU, "motion");
+    m.motion_dps = 3.5f;
+    EXPECT(&m, sizeof m, MSG_SRC_IMU, NULL);
 
     m.h.version = MSG_VERSION + 1;
     EXPECT(&m, sizeof m, MSG_SRC_IMU, "version");

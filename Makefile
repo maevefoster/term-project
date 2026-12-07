@@ -34,12 +34,12 @@ HB_SRC     := src/common/heartbeat.c
 CAM_SRC    := src/cam_proc/main.c src/cam_proc/v4l2_cap.c src/cam_proc/frame_stats.c \
               src/cam_proc/markers.c src/cam_proc/posture_detect.c
 IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c \
-              src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c
+              src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c src/common/posture_params.c
 REPLAY_SRC := tools/filter_replay.c src/imu_proc/imu_replay.c src/imu_proc/imu_filter.c \
-              src/imu_proc/mpu6050.c
-HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/hub/posture_params.c \
+              src/imu_proc/mpu6050.c src/common/posture_params.c
+HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/common/posture_params.c \
               src/hub/fusion.c src/common/msg.c
-FUSION_REPLAY_SRC := tools/fusion_replay.c src/hub/fusion.c src/hub/posture_params.c \
+FUSION_REPLAY_SRC := tools/fusion_replay.c src/hub/fusion.c src/common/posture_params.c \
               src/hub/hub_state.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
@@ -47,7 +47,8 @@ TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_postu
               $(BUILD)/test_sup_policy $(BUILD)/test_heartbeat \
               $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
               $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks \
-              $(BUILD)/test_imu_replay $(BUILD)/test_posture_params
+              $(BUILD)/test_imu_replay $(BUILD)/test_posture_params $(BUILD)/test_imu_filter \
+              $(BUILD)/test_fusion
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
@@ -65,7 +66,8 @@ all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc $(BUIL
      $(BUILD)/fusion_replay
 
 # Posture workbench (also builds on WSL; no hardware):
-#   build/filter_replay REC.csv [OUT.csv]   runs imu_filter.c over an imu_proc --record recording
+#   build/filter_replay [--config C.conf] REC.csv [OUT.csv]
+#                                           runs imu_filter.c over an imu_proc --record recording
 #   build/fusion_replay --config C.conf [--set name=value] FILTERED.csv [OUT.csv]
 #                                           runs fusion.c over filter_replay's output at 1 Hz
 replay: $(BUILD)/filter_replay $(BUILD)/fusion_replay
@@ -76,7 +78,15 @@ $(BUILD)/filter_replay: $(call obj,$(REPLAY_SRC))
 $(BUILD)/fusion_replay: $(call obj,$(FUSION_REPLAY_SRC))
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
 
-$(BUILD)/test_posture_params: $(call obj,tests/test_posture_params.c src/hub/posture_params.c)
+$(BUILD)/test_posture_params: $(call obj,tests/test_posture_params.c src/common/posture_params.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_imu_filter: $(call obj,tests/test_imu_filter.c src/imu_proc/imu_filter.c src/imu_proc/imu_replay.c \
+                         src/imu_proc/mpu6050.c src/common/posture_params.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_fusion: $(call obj,tests/test_fusion.c src/hub/fusion.c src/hub/hub_state.c \
+                     src/common/posture_params.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
 
 $(BUILD)/test_imu_replay: $(call obj,tests/test_imu_replay.c src/imu_proc/imu_replay.c src/imu_proc/mpu6050.c)
@@ -151,6 +161,7 @@ test: $(TESTS)
 	@echo "== tools/resmon.py --self-test"; python3 tools/resmon.py --self-test
 	@echo "== tools/posture_eval.py --self-test"; python3 tools/posture_eval.py --self-test
 	@echo "== tools/imu_segments.py --self-test"; python3 tools/imu_segments.py --self-test
+	@echo "== tools/posture_watch.py --self-test"; python3 tools/posture_watch.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).

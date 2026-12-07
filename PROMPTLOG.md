@@ -150,3 +150,24 @@ until those runs passed.
   records (mode changes, disk and thermal warnings, restarts), with a sync-failure count in `HEALTH` and a unit test.
 - **Checked/changed:** plans approved; committed locally, not yet built on the Pi. Prompt 90 asked for this update
   to the log.
+
+## 13. Overnight run, posture settings, and the generated filter and fusion (2026-12-06, prompts 91 onward)
+
+- **Overnight evaluation:** two short trials (the first exposed a results-folder permission bug in Claude's script,
+  fixed), then the full unattended run. Claude recorded the results in EVALUATION.md, including the open
+  observations (slower idle I2C reads, `throttled=unknown`).
+- **Posture settings:** at our request Claude built a settings file (`posture.conf`) with validation and live reload,
+  so thresholds can be changed on the running Pi, plus offline replay and scoring tools (`fusion_replay`,
+  `posture_eval.py`, `imu_segments.py`).
+- **Change of rule:** Claude first declined to write the complementary filter and fusion state machine, citing
+  CLAUDE.md. We told it the handwritten-code reading was a misconception: generated code is allowed as long as we
+  understand it and can change it by hand. CLAUDE.md and DESIGN.md were updated (Tiffany to confirm for her HSV/CVA
+  code); the buzzer was deferred in favor of a console display.
+- **Claude generated, after an approved plan:** the complementary filter (`src/imu_proc/imu_filter.c`: gyro bias
+  measurement and refresh, accelerometer tilt from configurable axes, blend with time constant `filter_tau_s`,
+  acceleration rejection), the fusion state machine (`src/hub/fusion.c`: calibration and its saved baseline, dead
+  band, dwell, pitch-AND-CVA rule, single-sensor rules, AWAY, IMU re-zero), `motion_dps` in `IMU_DATA` (message
+  version 4), hub's status file and `tools/posture_watch.py`, and unit tests for both algorithms. Every threshold is
+  a named setting; the angle thresholds are provisional until our Phase C measurements.
+- **Checked by us:** bench recordings A1 (still: gyro bias and noise) and A2 (hand-held tilts) on the Pi; the new code
+  was not yet built or run on the Pi when this entry was written.

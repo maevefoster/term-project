@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MSG_VERSION 3 /* 3: event body 200 -> 400 bytes */
+#define MSG_VERSION 4 /* 3: event body 200 -> 400 bytes; 4: IMU_DATA motion_dps */
 
 enum sensor_status {
     SENSOR_OK = 0,
@@ -62,8 +62,9 @@ struct msg_hdr {
 struct msg_imu_data {
     struct msg_hdr h;
     float pitch_deg;     /* valid only if pitch_valid */
-    uint8_t pitch_valid; /* 0 until the complementary filter exists */
-    uint8_t pad[3];
+    float motion_dps;    /* peak bias-corrected gyro rate since the last IMU_DATA, deg/s; >= 0 */
+    uint8_t pitch_valid; /* 1 once the filter has a pitch (bias measured, axes set) */
+    uint8_t pad[7];
 };
 
 struct msg_cam_data {
@@ -82,7 +83,7 @@ struct msg_event {
 };
 
 _Static_assert(sizeof(struct msg_hdr) == 24, "msg_hdr layout");
-_Static_assert(sizeof(struct msg_imu_data) == 32, "msg_imu_data layout");
+_Static_assert(sizeof(struct msg_imu_data) == 40, "msg_imu_data layout");
 _Static_assert(sizeof(struct msg_cam_data) == 48, "msg_cam_data layout");
 _Static_assert(sizeof(struct msg_event) == 456, "msg_event layout");
 

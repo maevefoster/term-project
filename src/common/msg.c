@@ -57,6 +57,8 @@ const char *msg_validate(const void *buf, size_t len, enum msg_source src)
             return "status";
         if (m.pitch_valid > 1 || (m.pitch_valid && !isfinite(m.pitch_deg)))
             return "pitch";
+        if (!isfinite(m.motion_dps) || m.motion_dps < 0.0f)
+            return "motion";
         return NULL;
     }
     case MSG_CAM_DATA: {

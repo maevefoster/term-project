@@ -113,10 +113,32 @@ static void test_errors(void)
     }
 }
 
+static void test_axes(void)
+{
+    struct posture_params p;
+    char err[POSTURE_ERR_MAX], text[16];
+
+    CHECK(parse("imu_up_axis = -y\nimu_forward_axis = Z\n", &p, err) == 0);
+    CHECK(p.imu_up_axis == -2.0 && p.imu_forward_axis == 3.0);
+    CHECK(posture_axis_index(p.imu_up_axis) == 1 && posture_axis_sign(p.imu_up_axis) == -1);
+    CHECK(posture_axis_index(p.imu_forward_axis) == 2 && posture_axis_sign(p.imu_forward_axis) == 1);
+    for (size_t i = 0; i < posture_param_count; i++) {
+        if (strcmp(posture_param_defs[i].name, "imu_up_axis") == 0) {
+            posture_param_text(i, p.imu_up_axis, text, sizeof text);
+            CHECK(strcmp(text, "-y") == 0);
+        }
+    }
+    CHECK(parse("imu_up_axis = +x\n", &p, err) == 0 && p.imu_up_axis == 1.0);
+    expect_error("imu_up_axis = w\n", "is not an axis");
+    expect_error("imu_up_axis = +xy\n", "is not an axis");
+    expect_error("imu_up_axis = 2\n", "is not an axis");
+    expect_error("imu_up_axis = +y\nimu_forward_axis = -y\n", "must be different axes");
+}
+
 static void test_format_and_diff(void)
 {
     struct posture_params a, b;
-    char err[POSTURE_ERR_MAX], buf[400], small[48];
+    char err[POSTURE_ERR_MAX], buf[1024], small[48];
     size_t next = 0, total = 0;
 
     CHECK(parse("slouch_on_deg = 12\nslouch_dwell_s = 5\n", &a, err) == 0);
@@ -224,6 +246,7 @@ int main(void)
     test_clear();
     test_good_file();
     test_errors();
+    test_axes();
     test_format_and_diff();
     test_apply();
     test_load();
