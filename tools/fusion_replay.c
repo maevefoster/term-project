@@ -187,11 +187,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "fusion_replay: %s: %s\n", config, err);
         return 1;
     }
-    for (int i = 0; i < nsets; i++) {
-        if (posture_params_apply(&params, sets[i], err, sizeof err) < 0) {
-            fprintf(stderr, "fusion_replay: --set %s: %s\n", sets[i], err);
-            return 1;
-        }
+    if (posture_params_apply_all(&params, sets, nsets, err, sizeof err) < 0) {
+        fprintf(stderr, "fusion_replay: --set %s\n", err);
+        return 1;
     }
     in = fopen(argv[optind], "r");
     if (!in) {

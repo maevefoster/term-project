@@ -420,3 +420,86 @@ over the last 10 minutes against the mean over minutes 10-20.
 
 **Not covered by this run:** the 10-minute unplug test, the loaded jitter runs with the camera running, posture
 accuracy, alert latency, and the 48-hour soak.
+
+## Phase B mount and axes, and the first live posture check (2026-12-06, IMU only)
+
+**B1 recording (live recording, analyzed offline).** IMU at the base of the neck (C7/T1), chip side toward the
+neck. `imu_proc --record`, 180 s at 100.0 Hz (17990 samples, 0 absent), holds of about 20 s labeled by hand.
+`tools/imu_segments.py --ref upright`, accelerometer means in g:
+
+| Hold | ax | ay | az | Pitch (filter p50) | From upright |
+|---|---|---|---|---|---|
+| upright | +0.943 | +0.082 | -0.402 | - (bias not yet measured) | - |
+| forward | +0.745 | +0.164 | -0.663 | 43.2° | +20° |
+| recline | +1.028 | +0.043 | -0.168 | 9.3° | -14° |
+| right | +0.831 | -0.273 | -0.505 | 33.2° | +10° |
+| left | +0.807 | +0.557 | -0.282 | 19.3° | -4° |
+| upright 2 | +0.957 | +0.117 | -0.366 | 23.3° | 0° |
+
+- Up is +x (about +0.94 g upright; the board sits about 23° off vertical, removed by calibration). Forward is +z:
+  az drops on the forward lean and rises on the recline. y is sideways. Set as `imu_up_axis = +x`,
+  `imu_forward_axis = +z` (DESIGN.md "Axis convention and sideways leans").
+- **Replay, not live:** `build/filter_replay --set imu_up_axis=+x --set imu_forward_axis=+z` then
+  `tools/posture_eval.py pitch`. The filter's pitch matches the accelerometer-only tilt (forward 43.2° vs 41.7°,
+  recline 9.3° vs 9.3°, left 19.3° vs 19.3°) and upright repeats (23.2° → 23.3°).
+- The filter waited 43 s (4303 samples `measuring_bias`) for a still 2-s window, so the first upright hold has no
+  pitch. Gyro bias measured -1.27, -2.13, -1.46 °/s; no 20-s refreshes in 180 s.
+- Leaning right reads +10° of pitch, enough for the provisional 10° slouch threshold: a known false positive.
+  Team decision: sideways leans are out of scope for scoring (DESIGN.md).
+
+**Live check (as a service, console only).** After setting the axes in `/etc/posture/posture.conf`, the live
+reload picked them up. `tools/posture_watch.py`: after `systemctl restart posture-supervisor` a pitch appeared
+within about 3 s (the subject sitting normally, so the 43 s in B1 is not the usual case); after calibration,
+leaning forward past 10° gave SLOUCH and sitting up straight returned to GOOD; leaning right also gave SLOUCH,
+as B1 predicted. Times were observed on the console, not measured from the log.
+
+**Not covered:** labeled scoring (Phase C), alert latency measured from the log, and the camera.
+
+## Phase C session C1: scripted postures, IMU only (2026-12-06, live recording, scored by replay)
+
+**Live recording, analyzed by replay.** One subject, neck mount as in Phase B, axes +x/+z. `imu_proc --record`,
+900 s at 100 Hz (89990 samples, 0 absent), 26 hand-typed labels: 3 shuffled rounds of upright, mild slouch,
+strong slouch, recline, lean-in, phone, reach and stand-away, about 30 s each. Labels per DESIGN.md (lean-in and
+phone are SLOUCH; reach and away are IGNORE). Gyro bias -1.01, -3.08, -1.95 °/s, no refreshes. Then
+`filter_replay`, `posture_eval.py pitch`, `fusion_replay` and `posture_eval.py score`, all with
+`/etc/posture/posture.conf`. No camera data, so the fusion ran DEGRADED(imu-only) with the `imu_only_*` settings.
+Three labels had typos (`SLOUCh`, `lean0in`, `IGNORe`); scoring reads the first word case-insensitively, so they
+counted as intended.
+
+**Pitch per hold (p50, degrees; first 5 s of each hold skipped).** Calibration baseline from the first upright hold,
+about 16.5°.
+
+| Posture | Hold p50s | From baseline |
+|---|---|---|
+| upright (7 holds) | 16.5, 14.7, 9.8, 17.2, 15.8, 11.4, 10.9 | -7 to +1 |
+| recline (3) | 3.5, -0.4, 2.8 | -13 to -17 |
+| mild slouch (3) | 30.5, 22.3, 22.6 | +6 to +14 |
+| lean-in (3) | 33.4, 30.3, 25.1 | +9 to +17 |
+| phone (3) | 27.5, 34.0, 35.3 | +11 to +19 |
+| strong slouch (3) | 33.7, 35.2, 35.3 | +17 to +19 |
+
+- Upright varied about 7° between holds and drifted down through the session; the highest upright moment was
+  about +6.6° (p95 of the hold at 806 s). The weakest slouch holds (two mild, one lean-in) sat at +6 to +9°.
+
+**Score at the provisional thresholds (imu_only on 10 / off 6, dwell 5 s), 1-s ticks:** GOOD truth 338 ticks:
+329 GOOD, 0 SLOUCH, 9 UNKNOWN (calibration). SLOUCH truth 305 ticks: 230 SLOUCH, 75 GOOD. 127 ticks not scored.
+**Detection 75.4 % (target ≥ 85 %, missed); false positives 0.0 % (target < 5 %, met).**
+
+**Threshold sweep on the same recording (replay; off = on - 3):**
+
+| imu_only on / off | Detection | False positive |
+|---|---|---|
+| 6 / 3 | 98.7 % | 0.0 % |
+| 7 / 4 | 93.4 % | 0.0 % |
+| 8 / 5 | 82.0 % | 0.0 % |
+| 9 / 6 | 75.7 % | 0.0 % |
+| 10 / 7 | 75.4 % | 0.0 % |
+
+- on = 5 did not run: each `--set` was checked on its own, so `on=5` was rejected while the file still had off = 6.
+  Fixed afterwards (`posture_params_apply_all`, the overrides are checked together); not yet rerun.
+- C1 has no false positives at any threshold, so it cannot show where they start. **Candidate: 7 / 4**, about
+  0.4° above the highest upright moment. Chosen on C1, so these rates are optimistic; the reported accuracy must
+  come from a session not used for tuning (C2, ideally another subject or a fresh mount).
+
+**Not covered:** a second session or subject, the camera and fused confusion matrices, AWAY (off), and
+natural-work false positives (Phase D).

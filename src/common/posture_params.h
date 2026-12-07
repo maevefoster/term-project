@@ -129,6 +129,13 @@ int posture_params_load(const char *path, struct posture_params *out, char *err,
 int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
                          size_t err_cap);
 
+/* Applies n assignments in order (a later one wins over an earlier one for
+ * the same name), then checks the on/off pairs and axes once on the result,
+ * so the order of several --set options doesn't matter. On error *p is
+ * unchanged and err names the assignment or the pair at fault. */
+int posture_params_apply_all(struct posture_params *p, const char *const *assignments, int n,
+                             char *err, size_t err_cap);
+
 /* Writes "name=value" pairs (unset ones as "name=unset") for settings
  * from index *next on, as many as fit in cap, and advances *next. Returns
  * the number written, so a caller can split them over several log records. */

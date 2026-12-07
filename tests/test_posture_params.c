@@ -189,6 +189,43 @@ static void test_apply(void)
     CHECK(memcmp(&p, &before, sizeof p) == 0);
 }
 
+/* Several --set options are checked together, so lowering both halves of a
+ * pair works in either order (C1 sweep, 2026-12-06: on=5 failed while the
+ * file still had off=6). */
+static void test_apply_all(void)
+{
+    struct posture_params p, before;
+    char err[POSTURE_ERR_MAX];
+    const char *lower[] = { "imu_only_slouch_on_deg=5", "imu_only_slouch_off_deg=2" };
+    const char *lower_rev[] = { "imu_only_slouch_off_deg=2", "imu_only_slouch_on_deg=5" };
+    const char *bad_pair[] = { "imu_only_slouch_on_deg=5", "imu_only_slouch_off_deg=7" };
+    const char *bad_name[] = { "imu_only_slouch_on_deg=5", "no_such=1" };
+    const char *twice[] = { "imu_only_slouch_on_deg=5", "imu_only_slouch_on_deg=8" };
+
+    CHECK(parse("imu_only_slouch_on_deg = 10\nimu_only_slouch_off_deg = 6\n", &p, err) == 0);
+    before = p;
+    CHECK(posture_params_apply_all(&p, lower, 2, err, sizeof err) == 0);
+    CHECK(p.imu_only_slouch_on_deg == 5.0 && p.imu_only_slouch_off_deg == 2.0);
+
+    p = before;
+    CHECK(posture_params_apply_all(&p, lower_rev, 2, err, sizeof err) == 0);
+    CHECK(p.imu_only_slouch_on_deg == 5.0 && p.imu_only_slouch_off_deg == 2.0);
+
+    p = before;
+    CHECK(posture_params_apply_all(&p, twice, 2, err, sizeof err) == 0);
+    CHECK(p.imu_only_slouch_on_deg == 8.0); /* the later one wins */
+
+    p = before;
+    CHECK(posture_params_apply_all(&p, bad_pair, 2, err, sizeof err) == -1);
+    CHECK(strstr(err, "imu_only_slouch_off_deg") != NULL);
+    CHECK(memcmp(&p, &before, sizeof p) == 0);
+    CHECK(posture_params_apply_all(&p, bad_name, 2, err, sizeof err) == -1);
+    CHECK(strstr(err, "no_such") != NULL);
+    CHECK(memcmp(&p, &before, sizeof p) == 0);
+    CHECK(posture_params_apply_all(&p, lower, 0, err, sizeof err) == 0); /* none: no change */
+    CHECK(memcmp(&p, &before, sizeof p) == 0);
+}
+
 static void test_load(void)
 {
     char path[] = "/tmp/posture_params.XXXXXX";
@@ -249,6 +286,7 @@ int main(void)
     test_axes();
     test_format_and_diff();
     test_apply();
+    test_apply_all();
     test_load();
     test_shipped_file();
     if (failures) {

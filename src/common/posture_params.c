@@ -271,11 +271,11 @@ int posture_params_load(const char *path, struct posture_params *out, char *err,
     return 0;
 }
 
-int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
-                         size_t err_cap)
+/* One "name=value" onto *p: name and value checked, the on/off pairs and
+ * axes not (the caller checks those once all assignments are in). */
+static int apply_one(struct posture_params *p, const char *assignment, char *err, size_t err_cap)
 {
     int seen[sizeof posture_param_defs / sizeof posture_param_defs[0]];
-    struct posture_params tmp = *p;
     char line[LINE_MAX_LEN + 1];
     size_t n = strlen(assignment);
 
@@ -285,7 +285,30 @@ int posture_params_apply(struct posture_params *p, const char *assignment, char 
         return -1;
     }
     memcpy(line, assignment, n + 1);
-    if (parse_line(line, 1, &tmp, seen, err, err_cap) < 0 || check_pairs(&tmp, err, err_cap) < 0)
+    return parse_line(line, 1, p, seen, err, err_cap) < 0 ? -1 : 0;
+}
+
+int posture_params_apply(struct posture_params *p, const char *assignment, char *err,
+                         size_t err_cap)
+{
+    return posture_params_apply_all(p, &assignment, 1, err, err_cap);
+}
+
+int posture_params_apply_all(struct posture_params *p, const char *const *assignments, int n,
+                             char *err, size_t err_cap)
+{
+    struct posture_params tmp = *p;
+    char why[POSTURE_ERR_MAX];
+
+    for (int i = 0; i < n; i++) {
+        if (apply_one(&tmp, assignments[i], why, sizeof why) < 0) {
+            snprintf(err, err_cap, "%.60s: %s", assignments[i], why);
+            return -1;
+        }
+    }
+    /* Pairs are checked on the result, so "--set on=5 --set off=2" works
+     * in either order even when the file had off=6. */
+    if (check_pairs(&tmp, err, err_cap) < 0)
         return -1;
     *p = tmp;
     return 0;
