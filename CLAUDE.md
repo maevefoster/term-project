@@ -46,6 +46,7 @@
 - Suppress alerts in **AWAY**. In DEGRADED mode, continue coaching from the valid sensor with the documented stricter thresholds (numerical values are not specified in the M2 design).
 - Target alert latency: buzzer/speaker goes off **within 5 s of the qualifying bad-posture check**, subject to documented hysteresis/cooldown. Make timestamp definitions explicit so the metric is reproducible.
 - Buzzer GPIO is **GPIO18** through a transistor using `libgpiod` (`/dev/gpiochip0` expected). Verify the chip/line mapping on the Pi before driving it. Log commanded buzzer events; the design explicitly does **not** claim physical speaker/buzzer-failure detection.
+- **Team decision 2026-12-07: OR instead of AND.** With both sensors usable, slouch is pitch bad **OR** CVA bad (`fusion_rule = or`, pitch 7 / 4), chosen from session F1 because the camera can't see a back-only slouch. Recorded as a deviation from M2 in `DESIGN.md` item 8 with the evidence; AND remains available as `fusion_rule = and`. The 5 s hysteresis is unchanged.
 - **Team decision 2026-12-06: buzzer deferred.** For now the alert is the posture change to SLOUCH shown on the console (`tools/posture_watch.py`) and logged as a `POSTURE` record; alert latency is measured to that record. Recorded as a deviation from M2 in `DESIGN.md`. The GPIO18 rules above apply if the buzzer comes back.
 
 ## 4. Logging, failure handling, and soak behavior

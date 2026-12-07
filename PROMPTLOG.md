@@ -191,3 +191,5 @@ until those runs passed.
   the main cause to camera gaps (each tick used only the latest camera message) and proposed a camera hold; Maeve
   approved. Claude generated `cam_hold_s` and `cam_gate_reading()` (hub and `fusion_replay`), the camera-only
   timer pause in `fusion.c`, the `--camcheck` wait for a valid pitch, and tests. Not yet built on the Pi.
+- **Decided (same day, after the F1 rescore):** we chose `fusion_rule = or` with pitch 7/4 (a deviation from the M2
+  AND gate). Claude set them in `deploy/posture.conf` and recorded the decision and evidence in DESIGN.md item 8.

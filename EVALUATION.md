@@ -789,3 +789,22 @@ fused better than either sensor alone: met for OR only (AND is below IMU-only).
 **Changes made from this (unverified when written):** `cam_hold_s = 2` and the camera-only timer pause
 (DESIGN.md, camera gate), and `--camcheck` waits for a valid pitch. Re-score F1 with them before choosing
 `fusion_rule` and the fused pitch thresholds.
+
+**F1 rescored with the camera hold (commit 75eb90c, `cam_hold_s = 2`; REPLAY, same trace and scoring).** `make`
+and `make test` passed on the Pi at 75eb90c (all C tests and tool self-tests); `make asan` not run (needs WSL).
+
+| Run | Detection | False positives | Detection after calibration (of 252 s) |
+|---|---|---|---|
+| IMU only | 57.9 % | 0.0 % | 69.4 % |
+| Camera only | 56.6 % (was 14.6 %) | 0.8 % | 67.9 % |
+| Both, AND, pitch 10/6 | 33.1 % (was 42.4 %) | 0.0 % | 39.7 % |
+| Both, AND, pitch 7/4 | 45.0 % | 0.0 % | 54.0 % |
+| Both, OR, pitch 10/6 | 61.9 % | 0.8 % | 74.2 % |
+| Both, OR, pitch 7/4 | 70.2 % | 0.8 % | 84.1 % |
+
+The first two columns use the standard denominators (all 302 scored SLOUCH seconds and 262 GOOD seconds,
+UNKNOWN included). The last column leaves out the 50 SLOUCH seconds before the late calibration; it is given
+only to separate that session problem from the rule, not as the reported result. AND got worse with the hold:
+camera gaps used to fall back to the IMU-only rule (pitch 7/4 alone), and now they keep the AND rule, so a
+back-only slouch needs the CVA too. Only OR beats each sensor alone; OR 7/4 is closest to the targets (85 %
+detection still missed on the standard denominator; false positives met).
