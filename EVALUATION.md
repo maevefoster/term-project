@@ -528,3 +528,22 @@ Hold labels are the intended posture, not checked against the camera, which matt
 **Not done:** the same session at other margins for Maeve (10 and 15 deg), IMU and fused results, a third person,
 a second lighting condition and camera side, `cva_off_deg` and the camera-only DEGRADED values, the 5 s
 alert-latency measurement.
+
+### mae1 at other margins (same recording, same definitions; 10 and 15 deg re-run)
+
+Pooled share of seconds inside a run of N or more at M deg below her 79.1 deg baseline (GOOD 181 s, BAD 172 s):
+
+| Margin | GOOD N>=3 / 5 / 10 | BAD N>=3 / 5 / 10 | drink_bad N>=5 | drink_good N>=5 |
+|---|---|---|---|---|
+| 10 deg | 9 / 7 / 7 % | 83 / 78 / 65 % | 30 % | 30 % |
+| 12 deg | 6 / 6 / 6 % | 80 / 77 / 61 % | 28 % | 26 % |
+| 15 deg | 3 / 3 / 0 % | 75 / 70 / 58 % | 12 % | 14 % |
+
+**No single margin meets both targets for this person with the camera alone:** the false-alarm share only falls
+under 5 % at 15 deg, where detection is 70 % (N >= 5); at 10 and 12 deg detection is 77 to 78 % with 6 to 7 %
+false alarms. Changing the margin moves the numbers by a few points; the two largest contributions stay where they
+are: `drink_bad` is caught for only 12 to 30 % of its seconds (the camera reads an almost upright head), and
+`drink_good` is flagged for 14 to 30 %. Without the `drink_bad` holds the other three BAD activities are caught
+for about 94 % of their seconds at 12 deg and N >= 5 (a diagnostic split made after seeing the data, not a result).
+A longer dwell does not remove the `drink_good` alarms (26 to 30 % at N >= 10): that hold has a sustained
+forward head. Not run: the same margins on the natural3 recording.
