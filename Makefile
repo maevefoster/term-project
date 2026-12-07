@@ -7,8 +7,11 @@
 #   make memcheck-cam    run cam_proc under valgrind for MEMCHECK_SECS (Pi, live camera;
 #                        start build/hub first or its events only go to stderr)
 #   make camdebug        build build/cam_debug, the live marker debug viewer (Pi desktop, SDL2)
+#   make replay          build build/filter_replay and build/fusion_replay (posture workbench; also on WSL)
 #   make boundarycheck   grep src/ for network, model and image-writing APIs
 #   make jitterbench     mechanism C experiment on the Pi (service stopped; BENCH_SECS=60 for a quick check)
+#   make killtrials      mechanism E kill trials on the Pi (service running; KILL_TRIALS=1 for a quick check)
+#   make overnight       unattended kill trials + jitter benchmark + resources (Pi, ~6 h)
 #   make deploy PI=pi@<host>
 #   sudo make install    copy built binaries to $(LIBDIR) and install the systemd unit (Pi)
 #   sudo make uninstall  stop/disable the service, remove unit and binaries (keeps logs)
@@ -32,16 +35,23 @@ CAM_SRC    := src/cam_proc/main.c src/cam_proc/v4l2_cap.c src/cam_proc/frame_sta
               src/cam_proc/markers.c src/cam_proc/posture_detect.c
 IMU_SRC    := src/imu_proc/main.c src/imu_proc/mpu6050.c src/imu_proc/sampler.c \
               src/imu_proc/rt_stats.c src/imu_proc/imu_filter.c
-HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/common/msg.c
+REPLAY_SRC := tools/filter_replay.c src/imu_proc/imu_replay.c src/imu_proc/imu_filter.c \
+              src/imu_proc/mpu6050.c
+HUB_SRC    := src/hub/main.c src/hub/hub_state.c src/hub/hub_checks.c src/hub/posture_params.c \
+              src/hub/fusion.c src/common/msg.c
+FUSION_REPLAY_SRC := tools/fusion_replay.c src/hub/fusion.c src/hub/posture_params.c \
+              src/hub/hub_state.c
 SUP_SRC    := src/supervisor/main.c src/supervisor/sup_policy.c
 TESTS      := $(BUILD)/test_applog $(BUILD)/test_frame_stats $(BUILD)/test_posture_detect \
               $(BUILD)/test_mpu6050 $(BUILD)/test_msg $(BUILD)/test_hub_state $(BUILD)/test_ipc \
               $(BUILD)/test_sup_policy $(BUILD)/test_heartbeat \
               $(BUILD)/test_purple_pair $(BUILD)/test_posture_selftest \
-              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats
+              $(BUILD)/test_imu_ring $(BUILD)/test_rt_stats $(BUILD)/test_hub_checks \
+              $(BUILD)/test_imu_replay $(BUILD)/test_posture_params
 
 LIBDIR       ?= /usr/local/lib/posture-coach
 UNIT_DIR     ?= /etc/systemd/system
+CONF_DIR     ?= /etc/posture
 UNIT         := posture-supervisor.service
 SERVICE_USER ?= $(SUDO_USER)
 BINS         := supervisor hub imu_proc cam_proc
@@ -49,9 +59,28 @@ BINS         := supervisor hub imu_proc cam_proc
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
 .PHONY: all test asan memcheck memcheck-cam camdebug boundarycheck deploy soakcheck jitterbench clean \
-        install uninstall
+        install uninstall killtrials overnight replay
 
-all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc
+all: $(BUILD)/supervisor $(BUILD)/hub $(BUILD)/cam_proc $(BUILD)/imu_proc $(BUILD)/filter_replay \
+     $(BUILD)/fusion_replay
+
+# Posture workbench (also builds on WSL; no hardware):
+#   build/filter_replay REC.csv [OUT.csv]   runs imu_filter.c over an imu_proc --record recording
+#   build/fusion_replay --config C.conf [--set name=value] FILTERED.csv [OUT.csv]
+#                                           runs fusion.c over filter_replay's output at 1 Hz
+replay: $(BUILD)/filter_replay $(BUILD)/fusion_replay
+
+$(BUILD)/filter_replay: $(call obj,$(REPLAY_SRC))
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/fusion_replay: $(call obj,$(FUSION_REPLAY_SRC))
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_posture_params: $(call obj,tests/test_posture_params.c src/hub/posture_params.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
+
+$(BUILD)/test_imu_replay: $(call obj,tests/test_imu_replay.c src/imu_proc/imu_replay.c src/imu_proc/mpu6050.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
 $(BUILD)/%.o: %.c
 	@mkdir -p $(dir $@)
@@ -84,6 +113,9 @@ $(BUILD)/test_rt_stats: $(call obj,tests/test_rt_stats.c src/imu_proc/rt_stats.c
 $(BUILD)/test_msg: $(call obj,tests/test_msg.c src/common/msg.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -lm -o $@
 
+$(BUILD)/test_hub_checks: $(call obj,tests/test_hub_checks.c src/hub/hub_checks.c)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
+
 $(BUILD)/test_hub_state: $(call obj,tests/test_hub_state.c src/hub/hub_state.c)
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) $^ $(LDFLAGS) -o $@
 
@@ -115,6 +147,10 @@ $(BUILD)/test_posture_detect: $(call obj,tests/test_posture_detect.c src/cam_pro
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do echo "== $$t"; ./$$t; done
 	@echo "== tools/jitter_stats.py --self-test"; python3 tools/jitter_stats.py --self-test
+	@echo "== tools/kill_analyze.py --self-test"; python3 tools/kill_analyze.py --self-test
+	@echo "== tools/resmon.py --self-test"; python3 tools/resmon.py --self-test
+	@echo "== tools/posture_eval.py --self-test"; python3 tools/posture_eval.py --self-test
+	@echo "== tools/imu_segments.py --self-test"; python3 tools/imu_segments.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).
@@ -166,8 +202,16 @@ install:
 	sed -e 's|@USER@|$(SERVICE_USER)|g' -e 's|@LIBDIR@|$(LIBDIR)|g' \
 		deploy/$(UNIT).in > $(UNIT_DIR)/$(UNIT)
 	chmod 644 $(UNIT_DIR)/$(UNIT)
+	install -d -m 755 $(CONF_DIR)
+	@if [ -e $(CONF_DIR)/posture.conf ]; then \
+		echo "install: keeping existing $(CONF_DIR)/posture.conf (shipped defaults: deploy/posture.conf)"; \
+	else \
+		install -m 644 deploy/posture.conf $(CONF_DIR)/posture.conf && \
+		echo "install: wrote $(CONF_DIR)/posture.conf"; \
+	fi
 	systemctl daemon-reload
 	@echo "installed for user $(SERVICE_USER)."
+	@echo "posture settings: sudo nano $(CONF_DIR)/posture.conf (hub reloads it when saved)"
 	@echo "start now and at boot: sudo systemctl enable --now posture-supervisor"
 	@echo "after an update:       sudo systemctl restart posture-supervisor"
 
@@ -185,6 +229,31 @@ uninstall:
 BENCH_SECS ?= 1800
 jitterbench: $(BUILD)/imu_proc
 	sudo SECS=$(BENCH_SECS) BIN=./$(BUILD)/imu_proc bash tools/jitterbench.sh
+
+# Mechanism E kill trials (Pi, service running, as the service user):
+# KILL_TRIALS kills each of imu_proc, cam_proc and hub at random times, 65-95 s
+# apart (about 40 min for 10 each), then the analysis of posture.log.
+# Quick check: make killtrials KILL_TRIALS=1
+KILL_TRIALS ?= 10
+POSTURE_LOG ?= /var/lib/posture/posture.log
+killtrials:
+	@out=bench/kills-$$(date +%Y%m%d-%H%M%S); \
+	python3 tools/kill_trials.py --trials $(KILL_TRIALS) --out $$out.csv && \
+	python3 tools/kill_analyze.py $$out.csv $(POSTURE_LOG) | tee $$out.txt
+
+# Unattended evaluation run (Pi, about 6 hours): setup, kill trials, jitter
+# benchmark, resource monitoring, then bench/overnight-<date>/overnight-summary.md.
+# Runs as root under systemd-run, so it survives logout. Follow it with
+# journalctl -u posture-overnight -f; stop it with
+# sudo systemctl stop posture-overnight (the service is started again).
+RES_MIN ?= 180
+overnight:
+	sudo systemd-run --unit=posture-overnight --collect \
+		--setenv=REPO=$(CURDIR) --setenv=RUN_USER=$$(id -un) \
+		--setenv=KILL_TRIALS=$(KILL_TRIALS) --setenv=BENCH_SECS=$(BENCH_SECS) \
+		--setenv=RES_MIN=$(RES_MIN) /bin/bash $(CURDIR)/tools/overnight.sh
+	@echo "overnight: started as unit posture-overnight; follow with: journalctl -u posture-overnight -f"
+	@echo "overnight: results will be in $(CURDIR)/bench/overnight-<date>/overnight-summary.md"
 
 soakcheck:
 	@echo "$@: not implemented in M3"; exit 1

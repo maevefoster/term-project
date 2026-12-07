@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -37,6 +38,7 @@
 #define CAM_RETRY_NS     (5 * NS_PER_S) /* ABSENT retry period (CLAUDE.md section 3) */
 #define CAM_IDLE_MS      250            /* sleep slice while waiting to retry */
 #define CAM_HEALTH_S     3600
+#define CAM_NICE         5    /* M2 architecture diagram */
 #define CAM_DATA_NS      (200 * NS_PER_MS) /* CAM_DATA to hub at 5 Hz (design) */
 #define CAM_OBS_MAX_AGE_NS NS_PER_S        /* older observations are not sent as valid */
 
@@ -255,6 +257,8 @@ int main(int argc, char **argv)
     struct heartbeat hb;
     const char *run_dir = IPC_DEFAULT_RUN_DIR;
     int64_t start, next_summary, next_health, next_data, next_retry = 0;
+    int nice_errno = 0, nice_now;
+    char nice_str[16];
     int exit_code = 0;
     int opt;
 
@@ -291,6 +295,18 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* M2 diagram: SCHED_OTHER at nice 5, so image work gives way to hub and
+     * imu_proc under load. Lowering priority needs no privilege; if it
+     * fails anyway, the camera still runs. */
+    if (setpriority(PRIO_PROCESS, 0, CAM_NICE) < 0)
+        nice_errno = errno;
+    errno = 0;
+    nice_now = getpriority(PRIO_PROCESS, 0);
+    if (nice_now == -1 && errno != 0)
+        snprintf(nice_str, sizeof nice_str, "unknown");
+    else
+        snprintf(nice_str, sizeof nice_str, "%d", nice_now);
+
     start = mono_ns();
     fstats_new_window(&c.stats, start);
     next_summary = start + CAM_SUMMARY_S * NS_PER_S;
@@ -298,10 +314,12 @@ int main(int argc, char **argv)
     next_data = start;
     heartbeat_init(&hb, "cam_proc");
     ipc_event(&c.ipc, "CAM_START",
-              "ver=%d pid=%ld dev=%s want=%ux%u@%u summary_s=%d heartbeat=%s",
+              "ver=%d pid=%ld dev=%s want=%ux%u@%u summary_s=%d heartbeat=%s nice=%s",
               MSG_VERSION, (long)getpid(), c.dev_path, (unsigned)CAM_WIDTH,
               (unsigned)CAM_HEIGHT, (unsigned)CAM_FPS, CAM_SUMMARY_S,
-              hb.fd >= 0 ? "on" : "off");
+              hb.fd >= 0 ? "on" : "off", nice_str);
+    if (nice_errno)
+        ipc_event(&c.ipc, "CAM_NICE_FAILED", "wanted=%d errno=%d", CAM_NICE, nice_errno);
 
     while (!g_stop) {
         int64_t now = mono_ns();

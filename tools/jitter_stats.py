@@ -23,6 +23,7 @@ Targets (DESIGN.md evaluation plan, SCHED_FIFO under load):
 Percentiles are nearest-rank. Standard library only.
 """
 import math
+import os
 import re
 import sys
 
@@ -160,10 +161,11 @@ def main(argv):
         report(path, meta, res)
         summary.append((path, res))
     if len(summary) > 1:
-        print("\n   run                          jit p99 ms  max iv ms  gaps  missed %   targets")
+        print("\n   run           jit p99 ms  max iv ms  gaps  missed %   targets")
         for path, r in summary:
             met = sum((r["ok_jitter"], r["ok_gaps"], r["ok_misses"]))
-            print(f"   {path[-28:]:28}  {ms(r['jit_p99']):>10}  {ms(r['iv_max']):>9}  "
+            name = os.path.splitext(os.path.basename(path))[0]
+            print(f"   {name[:12]:12}  {ms(r['jit_p99']):>10}  {ms(r['iv_max']):>9}  "
                   f"{r['gaps']:>4}  {r['miss_pct']:>8.4f}  {met}/3")
     return 0
 

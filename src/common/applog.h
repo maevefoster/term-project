@@ -34,6 +34,8 @@ struct applog {
     off_t size;
     off_t cap;
     unsigned long write_failures;
+    unsigned long sync_failures;
+    int dirty; /* written since the last fdatasync */
     char path[APPLOG_PATH_MAX];
     char rot_path[APPLOG_PATH_MAX + 2];
     char proc[32];
@@ -59,6 +61,11 @@ int applog_write_as(struct applog *lg, const char *proc, const char *event,
 int applog_vwrite_as(struct applog *lg, const char *proc, const char *event,
                      const char *fmt, va_list ap)
     __attribute__((format(printf, 4, 0)));
+
+/* fdatasync if anything was written since the last sync (M2: "fsync
+ * batched"; the caller decides when). Returns 0, or -1 (counted in
+ * sync_failures, reported on stderr). */
+int applog_sync(struct applog *lg);
 
 void applog_close(struct applog *lg);
 

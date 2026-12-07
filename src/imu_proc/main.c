@@ -15,10 +15,16 @@
  * a buffer allocated up front and writes them as CSV at exit, separate from
  * the application log (tools/jitter_stats.py, make jitterbench).
  *
+ * Recording mode (--record FILE) writes every sample's time and raw counts
+ * for the filter workbench (build/filter_replay); lines typed on the
+ * terminal while recording are stored as labels. Run it by hand with the
+ * service stopped.
+ *
  * A missing sensor is reported ABSENT and retried with a backoff; the
  * process never exits for a missing sensor or a missing hub.
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <sched.h>
 #include <signal.h>
@@ -32,6 +38,7 @@
 
 #include "heartbeat.h"
 #include "imu_filter.h"
+#include "imu_replay.h"
 #include "imu_ring.h"
 #include "ipc_client.h"
 #include "mpu6050.h"
@@ -66,6 +73,20 @@ struct bench {
     uint64_t overflow;
 };
 
+/* Filter workbench recording (format: imu_replay.h). */
+struct recording {
+    const char *path;  /* NULL: not recording */
+    const char *label;
+    int64_t secs;      /* stop after this long; 0 = until signalled */
+    FILE *f;
+    int failed;        /* a write failed; recording stopped */
+    uint64_t samples;
+    int stdin_labels;  /* stdin is a terminal: typed lines become labels */
+    int stdin_flags;   /* to restore O_NONBLOCK on exit */
+    char line[IMU_REPLAY_LABEL_MAX];
+    size_t len;
+};
+
 struct imu_ctx {
     struct ipc_client ipc;
     struct sampler *smp;
@@ -93,9 +114,112 @@ struct imu_ctx {
     uint64_t missed_total;
 
     struct bench bench;
+    struct recording rec;
 };
 
 static volatile sig_atomic_t g_stop;
+
+static void rec_check(struct recording *rec)
+{
+    if (!rec->failed && ferror(rec->f)) {
+        fprintf(stderr, "imu_proc: writing %s failed; recording stopped\n", rec->path);
+        rec->failed = 1;
+    }
+}
+
+static int rec_open(struct recording *rec, const char *dev)
+{
+    time_t now = time(NULL);
+    struct tm tm;
+    char utc[32];
+
+    rec->f = fopen(rec->path, "w");
+    if (!rec->f)
+        return -1;
+    if (!gmtime_r(&now, &tm) || !strftime(utc, sizeof utc, "%Y-%m-%dT%H:%M:%SZ", &tm))
+        snprintf(utc, sizeof utc, "unknown");
+    fprintf(rec->f, "# imu_proc recording: label=%s dev=%s accel_lsb_per_g=16384 "
+                    "gyro_lsb_per_dps=131 temp=raw/340+36.53 start_utc=%s\n",
+            rec->label ? rec->label : "none", dev, utc);
+    fprintf(rec->f, "# t_ns: CLOCK_MONOTONIC when the read finished; then raw MPU-6050 counts\n");
+    fprintf(rec->f, "t_ns,ax,ay,az,temp,gx,gy,gz\n");
+
+    rec->stdin_labels = isatty(STDIN_FILENO);
+    if (rec->stdin_labels) {
+        rec->stdin_flags = fcntl(STDIN_FILENO, F_GETFL);
+        if (rec->stdin_flags < 0 ||
+            fcntl(STDIN_FILENO, F_SETFL, rec->stdin_flags | O_NONBLOCK) < 0)
+            rec->stdin_labels = 0;
+        else
+            fprintf(stderr, "imu_proc: recording to %s; type a label and press Enter "
+                            "to mark the recording\n", rec->path);
+    }
+    rec_check(rec);
+    return 0;
+}
+
+static void rec_sample(struct recording *rec, const struct imu_rec *r)
+{
+    if (!rec->f || rec->failed)
+        return;
+    fprintf(rec->f, "%lld,%d,%d,%d,%d,%d,%d,%d\n", (long long)r->done_ns, r->raw.ax, r->raw.ay,
+            r->raw.az, r->raw.temp, r->raw.gx, r->raw.gy, r->raw.gz);
+    rec->samples++;
+}
+
+/* "# open" / "# absent": replay restarts dt at 0 after these. */
+static void rec_event(struct recording *rec, const char *what)
+{
+    int64_t t = mono_ns();
+
+    if (!rec->f || rec->failed)
+        return;
+    fprintf(rec->f, "# %s mono=%lld.%09lld\n", what, (long long)(t / NS_PER_S),
+            (long long)(t % NS_PER_S));
+}
+
+/* Reads whatever was typed; each complete line becomes a label. */
+static void rec_poll_labels(struct recording *rec)
+{
+    char buf[64];
+    ssize_t n;
+
+    if (!rec->f || rec->failed || !rec->stdin_labels)
+        return;
+    while ((n = read(STDIN_FILENO, buf, sizeof buf)) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] == '\n' || buf[i] == '\r') {
+                if (rec->len > 0) {
+                    int64_t t = mono_ns();
+
+                    rec->line[rec->len] = '\0';
+                    fprintf(rec->f, "# label mono=%lld.%09lld %s\n", (long long)(t / NS_PER_S),
+                            (long long)(t % NS_PER_S), rec->line);
+                    fprintf(stderr, "\nimu_proc: label recorded: %s\n", rec->line);
+                    rec->len = 0;
+                }
+            } else if (rec->len + 1 < sizeof rec->line) {
+                rec->line[rec->len++] = buf[i];
+            }
+        }
+    }
+    fflush(rec->f);
+    rec_check(rec);
+}
+
+static void rec_close(struct recording *rec)
+{
+    if (!rec->f)
+        return;
+    if (rec->stdin_labels)
+        (void)fcntl(STDIN_FILENO, F_SETFL, rec->stdin_flags);
+    if (fclose(rec->f) != 0 && !rec->failed)
+        fprintf(stderr, "imu_proc: closing %s: %s\n", rec->path, strerror(errno));
+    else
+        fprintf(stderr, "imu_proc: recorded %llu samples to %s\n",
+                (unsigned long long)rec->samples, rec->path);
+    rec->f = NULL;
+}
 
 static void on_signal(int sig)
 {
@@ -134,6 +258,7 @@ static void handle_rec(struct imu_ctx *c, const struct imu_rec *r)
         rt_stats_add(&c->rt, r->deadline_ns, r->wake_ns, r->missed);
         c->missed_total += r->missed;
         bench_add(&c->bench, r, 1);
+        rec_sample(&c->rec, r);
         mpu_scale(&r->raw, &c->last);
         imu_filter_update(&c->filter, &c->last,
                           c->prev_sample_ns >= 0
@@ -159,6 +284,7 @@ static void handle_rec(struct imu_ctx *c, const struct imu_rec *r)
         c->absent_events++;
         c->open_failures = 0;
         rt_stats_new_stream(&c->rt);
+        rec_event(&c->rec, "absent");
         ipc_event(&c->ipc, "IMU_ABSENT", "dev=%s i2c_err=%u op=%s errno=%d who_am_i=0x%02x",
                   c->dev_path, r->err_streak, r->op ? r->op : "none", r->err,
                   (unsigned)r->who_am_i);
@@ -178,6 +304,7 @@ static void handle_rec(struct imu_ctx *c, const struct imu_rec *r)
         c->status = SENSOR_OK;
         c->prev_sample_ns = -1;
         rt_stats_new_stream(&c->rt);
+        rec_event(&c->rec, "open");
         break;
     case IMU_REC_FATAL:
         ipc_event(&c->ipc, "IMU_FATAL", "dev=%s op=%s errno=%d", c->dev_path,
@@ -322,12 +449,17 @@ static void usage(const char *argv0)
     fprintf(stderr,
             "usage: %s [--dev PATH] [--run-dir DIR] [--sched fifo|other]\n"
             "          [--bench FILE [--bench-secs N] [--bench-label TEXT]]\n"
-            "  --dev PATH          I2C bus device (default %s)\n"
-            "  --run-dir DIR       hub socket directory (default %s)\n"
-            "  --sched fifo|other  sampler scheduling (default fifo, priority %d)\n"
-            "  --bench FILE        record every wake-up's timestamps, written as CSV at exit\n"
-            "  --bench-secs N      stop after N seconds (benchmark runs)\n"
-            "  --bench-label TEXT  label stored in the CSV header (e.g. idle_fifo)\n",
+            "          [--record FILE [--record-secs N] [--record-label TEXT]]\n"
+            "  --dev PATH           I2C bus device (default %s)\n"
+            "  --run-dir DIR        hub socket directory (default %s)\n"
+            "  --sched fifo|other   sampler scheduling (default fifo, priority %d)\n"
+            "  --bench FILE         record every wake-up's timestamps, written as CSV at exit\n"
+            "  --bench-secs N       stop after N seconds (benchmark runs)\n"
+            "  --bench-label TEXT   label stored in the CSV header (e.g. idle_fifo)\n"
+            "  --record FILE        write every sample (time, raw counts) for filter_replay;\n"
+            "                       lines typed on the terminal are stored as labels\n"
+            "  --record-secs N      stop recording (and exit) after N seconds\n"
+            "  --record-label TEXT  label stored in the recording's header\n",
             argv0, IMU_DEFAULT_DEV, IPC_DEFAULT_RUN_DIR, SAMPLER_RT_PRIORITY);
 }
 
@@ -340,6 +472,9 @@ int main(int argc, char **argv)
         { "bench", required_argument, NULL, 'b' },
         { "bench-secs", required_argument, NULL, 'n' },
         { "bench-label", required_argument, NULL, 'L' },
+        { "record", required_argument, NULL, 'o' },
+        { "record-secs", required_argument, NULL, 'e' },
+        { "record-label", required_argument, NULL, 'm' },
         { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
@@ -362,7 +497,7 @@ int main(int argc, char **argv)
     imu_filter_init(&c.filter);
     rt_stats_window(&c.rt);
 
-    while ((opt = getopt_long(argc, argv, "d:r:s:b:n:L:h", opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "d:r:s:b:n:L:o:e:m:h", opts, NULL)) != -1) {
         switch (opt) {
         case 'd':
             c.dev_path = optarg;
@@ -393,6 +528,19 @@ int main(int argc, char **argv)
         case 'L':
             c.bench.label = optarg;
             break;
+        case 'o':
+            c.rec.path = optarg;
+            break;
+        case 'e':
+            c.rec.secs = strtoll(optarg, NULL, 10);
+            if (c.rec.secs <= 0) {
+                usage(argv[0]);
+                return 2;
+            }
+            break;
+        case 'm':
+            c.rec.label = optarg;
+            break;
         case 'h':
             usage(argv[0]);
             return 0;
@@ -421,6 +569,12 @@ int main(int argc, char **argv)
             fprintf(stderr, "imu_proc: cannot allocate %zu benchmark records\n", c.bench.cap);
             return 1;
         }
+    }
+    /* Opened before the sampler starts, so its first "# open" is recorded. */
+    if (c.rec.path && rec_open(&c.rec, c.dev_path) < 0) {
+        fprintf(stderr, "imu_proc: cannot create %s: %s\n", c.rec.path, strerror(errno));
+        free(c.bench.recs);
+        return 1;
     }
     /* Keep memory resident so the sampler never waits on a page fault. Not
      * fatal: without permission sampling still works, with more risk. */
@@ -457,10 +611,11 @@ int main(int argc, char **argv)
     next_health = start + IMU_HEALTH_S * NS_PER_S;
     ipc_event(&c.ipc, "IMU_START",
               "ver=%d pid=%ld dev=%s addr=0x%02x rate_hz=%lld summary_s=%d heartbeat=%s "
-              "sched=%s rt_errno=%d mlock_errno=%d bench=%s",
+              "sched=%s rt_errno=%d mlock_errno=%d bench=%s record=%s",
               MSG_VERSION, (long)getpid(), c.dev_path, (unsigned)MPU_DEFAULT_ADDR,
               (long long)(NS_PER_S / RT_PERIOD_NS), IMU_SUMMARY_S, hb.fd >= 0 ? "on" : "off",
-              sched, smp.rt_errno, mlock_errno, c.bench.path ? "on" : "off");
+              sched, smp.rt_errno, mlock_errno, c.bench.path ? "on" : "off",
+              c.rec.path ? "on" : "off");
     if (want_fifo && smp.policy != SCHED_FIFO)
         ipc_event(&c.ipc, "IMU_RT_FALLBACK", "wanted=fifo:%d got=other errno=%d",
                   SAMPLER_RT_PRIORITY, smp.rt_errno);
@@ -500,7 +655,10 @@ int main(int argc, char **argv)
                 hb_loops = loops;
         }
 
+        rec_poll_labels(&c.rec);
         if (c.bench.path && c.bench.secs > 0 && now - start >= c.bench.secs * NS_PER_S)
+            break;
+        if (c.rec.path && c.rec.secs > 0 && now - start >= c.rec.secs * NS_PER_S)
             break;
     }
     if (c.fatal)
@@ -508,6 +666,7 @@ int main(int argc, char **argv)
 
     sampler_stop(&smp);
     drain(&c);
+    rec_close(&c.rec);
     if (tty)
         putchar('\n');
     if (c.bench.path) {

@@ -315,3 +315,108 @@ Tag clicks with the new setting: hue 250-285, S 0.22-0.37, V 0.52-0.89. White wa
 
 **Not done:** the lower hue edge near 244 (the ear tag reads 250-253 in the usual spot), fragments that shift a centroid,
 a maximum pair separation, other people and rooms, and recording sessions of the labeled postures in these conditions.
+
+## Mechanism C quick check: jitter benchmark, 60 s per configuration (2026-12-05, live, IMU only)
+
+**Live run on the Pi, not replay. A pipeline check, not the evaluation run:** the design asks for 30 minutes per
+configuration; this ran `make jitterbench BENCH_SECS=60` (commit c9f4766) with the posture-supervisor service stopped,
+as root, camera disconnected. Load was `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M` only (design: camera +
+stress-ng; deviation recorded in DESIGN.md, Step 3). No CPU pinning. Definitions: DESIGN.md, Step 3 ("Timing
+definitions"). Raw recordings in `bench/20261205-171128/` on the Pi (not in the repo).
+
+| Configuration | Wake-ups | Interval p50 / p99 / max (ms) | Jitter p99 (ms) | Wake latency p99 / max (ms) | Late > 1 ms | Gaps > 20 ms | Missed | Targets met |
+|---|---|---|---|---|---|---|---|---|
+| idle, default scheduler | 5992 | 9.999 / 10.151 / 12.510 | 0.447 | 0.233 / 2.639 | 16 | 0 | 0 (0 %) | 3/3 |
+| idle, SCHED_FIFO 80 | 5991 | 9.999 / 10.105 / 10.284 | 0.122 | 0.131 / 0.296 | 0 | 0 | 0 (0 %) | 3/3 |
+| load, default scheduler | 5987 | 10.000 / 15.971 / 27.151 | **7.091** | 6.576 / 16.990 | **706** | **17** | **5 (0.0834 %)** | **0/3** |
+| load, SCHED_FIFO 80 | 5991 | 10.000 / 10.210 / 10.309 | **0.228** | 0.291 / 0.440 | 0 | 0 | 0 (0 %) | **3/3** |
+
+Targets (SCHED_FIFO under load): p99 jitter ≤ 1 ms, no gap > 20 ms, deadline misses < 0.01 %.
+
+- Every run: no failed reads, no ring drops, no recording overflow. The FIFO runs reported `sched=fifo:80 rt_errno=0
+  mlock_errno=0`.
+- I2C burst read time (done − wake): p50 about 1.6 ms in every run (14 bytes at 100 kHz). Under load with the default
+  scheduler the read itself stretched to p99 6.6 ms, max 26.8 ms, because the thread was preempted during the read;
+  under FIFO p99 1.9 ms, max 2.5 ms.
+- **Finding (60 s only):** under load the default scheduler missed all three targets and SCHED_FIFO 80 met all three;
+  idle, both met them, with FIFO tighter (jitter p99 0.12 vs 0.45 ms, worst interval 10.3 vs 12.5 ms).
+
+**Not done:** the 30-minute runs, the loaded runs with the camera running, and repeat runs.
+
+## Overnight evaluation run: kill trials, 30-minute jitter benchmark, 3-hour resources (2026-12-06, live)
+
+**Live run on the Pi, not replay.** `make overnight` at commit 1d900c7, started 02:32:14 MST, ended 08:12:57 MST
+(CLOCK_MONOTONIC 34353.471 to 54795.985). Run unattended by `tools/overnight.sh`: setup (`make`, `make test`,
+install, service restart) ok in 33 s, then the three phases below, all ok. IMU wired and still, camera plugged in;
+nobody in front of the camera, so the camera reported `NO_MARKERS` and hub was in `DEGRADED(imu-only)` throughout.
+Raw results in `bench/overnight-20261206-023214/` on the Pi (copied to `C:\Users\maeve\bench\`, not in the repo).
+Two short trial runs came first (`KILL_TRIALS=1 BENCH_SECS=60 RES_MIN=5`): the first found that the kill-trial
+runner could not write its CSV into the root-owned results folder (fixed in 1d900c7); the second passed all phases.
+
+### Mechanism E: kill -9 recovery, 10 trials per process
+
+`tools/kill_trials.py` (seed 1796549567), 30 kills in random interleaved order, 65-95 s apart, each target running
+at least 61 s before its kill. Definitions (`tools/kill_analyze.py`): **detection** = supervisor's `SUP_CHILD_EXIT`
+time minus the kill time; **recovery** = the restarted process's `IMU_OPEN` / `CAM_OPEN` (for hub: hub's mode is
+logged again after `HUB_START`) minus the kill time. Both on CLOCK_MONOTONIC.
+
+| Process | Detected ≤ 3 s | Detection median / max | Recovered ≤ 5 s | Recovery median / max | Target (≥ 9/10 each) |
+|---|---|---|---|---|---|
+| hub | 10/10 | 0.001 / 0.001 s | 10/10 | 2.061 / 2.084 s | **met** |
+| cam_proc | 10/10 | 0.316 / 0.340 s | 10/10 | 1.681 / 1.723 s | **met** |
+| imu_proc | 10/10 | 0.002 / 0.003 s | 10/10 | 1.161 / 1.221 s | **met** |
+
+- Recovery is dominated by the supervisor's 1 s first-restart delay. Hub's extra second: `HUB_START` came 1.02-1.08
+  s after the kill and its first mode record about 1 s later (the 1 Hz tick).
+- cam_proc's detection was about 0.3 s, against about 0.001 s for the others. A likely cause is the kernel releasing
+  the V4L2 buffers before the exit is reported, but this was not investigated.
+- The log has 30 `SUP_RESTART` records, one per kill, and no watchdog records.
+
+### Mechanism C: jitter benchmark, 30 minutes per configuration
+
+`tools/jitterbench.sh` with `BENCH_SECS=1800`, as root, posture-supervisor service stopped (so `cam_proc` was **not**
+running). Load: `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M` only (design: camera + stress-ng; deviation
+recorded in DESIGN.md, Step 3). No CPU pinning. Definitions: DESIGN.md, Step 3 ("Timing definitions").
+
+| Configuration | Wake-ups | Interval p50 / p99 / max (ms) | Jitter p99 / max (ms) | Wake latency p99 / max (ms) | Late > 1 ms | Gaps > 20 ms | Missed | Targets met |
+|---|---|---|---|---|---|---|---|---|
+| idle, default scheduler | 179992 | 10.000 / 10.019 / 10.099 | 0.021 / 0.107 | 0.089 / 0.176 | 0 | 0 | 0 (0 %) | 3/3 |
+| idle, SCHED_FIFO 80 | 179991 | 10.000 / 10.010 / 10.067 | 0.011 / 0.067 | 0.026 / 0.084 | 0 | 0 | 0 (0 %) | 3/3 |
+| load, default scheduler | 179990 | 10.000 / 12.246 / 20.265 | **2.284** / 10.265 | 2.365 / 12.388 | **13398** | **2** | 0 (0 %) | **1/3** |
+| load, SCHED_FIFO 80 | 179991 | 10.001 / 10.125 / 10.519 | **0.170** / 0.519 | 0.208 / 0.546 | 0 | 0 | 0 (0 %) | **3/3** |
+
+Targets (SCHED_FIFO under load): p99 jitter ≤ 1 ms, no gap > 20 ms, deadline misses < 0.01 %.
+
+- **Finding:** under load, SCHED_FIFO 80 met all three targets; the default scheduler missed the jitter target
+  (p99 2.28 ms, 13398 wake-ups more than 1 ms late, 7.4 %) and the gap target (2 gaps, worst 20.3 ms), but lost no
+  slot. Idle, both met all targets, FIFO tighter. The 60 s check on 2026-12-05 showed the same ranking, with a
+  harsher default-scheduler result (0.083 % missed) over its shorter run.
+- Every run: no failed reads, no ring drops, no recording overflow; FIFO runs reported `sched=fifo:80 rt_errno=0
+  mlock_errno=0`.
+- **Open observation, not diagnosed:** the I2C burst read (done − wake) took p50 about 3.98 ms in both idle runs,
+  and in both short trial runs that night, against about 1.6 ms in every run on 2026-12-05; under load it was about
+  2.4 ms. The cause is not known (one candidate: the I2C clock follows the VPU core clock, which changes with load).
+  Bench evidence needed before any claim: `vcgencmd measure_clock core` idle and loaded, and the
+  `i2c_arm_baudrate` setting in `/boot/firmware/config.txt`. The read stays well inside the 10 ms period either way.
+
+### Resources: 3 hours, one sample per minute
+
+`tools/resmon.py --minutes 180` on a freshly restarted service, no kills during this phase. RSS growth = mean RSS
+over the last 10 minutes against the mean over minutes 10-20.
+
+| Process | Samples | Restarts | CPU mean / max % | RSS base → end (kB) | Growth | Target < 5 % |
+|---|---|---|---|---|---|---|
+| supervisor | 181 | 0 | 0.05 / 0.07 | 1440 → 1508 | 4.72 % | met (close) |
+| hub | 181 | 0 | 0.07 / 0.10 | 1504 → 1504 | 0.00 % | met |
+| imu_proc | 181 | 0 | 0.50 / 0.57 | 2520 → 2520 | 0.00 % | met |
+| cam_proc | 181 | 0 | 4.98 / 7.22 | 2500 → 2568 | 2.72 % | met |
+
+- SoC temperature max 74.0 °C, mean 49.5 °C: target < 80 °C met.
+- The supervisor's 4.72 % is 68 kB and close to the limit; with no restarts in this phase it says little about a
+  leak per restart. The 48-hour soak, which includes injected faults, is the real check.
+- Hub's hourly `HEALTH` at 3 h: `log_failures=0 sync_failures=0 rejects=0 gaps=0`, disk 89.2 % free, temperature
+  49.7 °C, `throttled=unknown` (hub could not read the firmware's throttle flag; to check on the Pi).
+  cam_proc `HEALTH`: 108992 frames in 10800 s, about 10 frames/s.
+
+**Not covered by this run:** the 10-minute unplug test, the loaded jitter runs with the camera running, posture
+accuracy, alert latency, and the 48-hour soak.

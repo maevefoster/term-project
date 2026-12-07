@@ -238,13 +238,36 @@ static void test_rotation(void)
     CHECK(strstr(g_buf, "LOG_ROTATED") != NULL);
     CHECK(strstr(g_buf, "EV i=299 ") != NULL);
     CHECK(lg.write_failures == 0);
+    CHECK(lg.sync_failures == 0);
+}
+
+static void test_sync(void)
+{
+    struct applog lg;
+    char p[128];
+
+    path_in_dir(p, sizeof p, "sync.log");
+    CHECK(applog_open(&lg, p, "cam_test", APPLOG_CAP) == 0);
+    CHECK(lg.dirty == 0);
+    CHECK(applog_sync(&lg) == 0);           /* nothing written: nothing to do */
+
+    CHECK(applog_write(&lg, "EV", "n=1") == 0);
+    CHECK(lg.dirty == 1);
+    CHECK(applog_sync(&lg) == 0);
+    CHECK(lg.dirty == 0 && lg.sync_failures == 0);
+    CHECK(applog_sync(&lg) == 0);           /* already synced */
+
+    CHECK(applog_write(&lg, "EV", "n=2") == 0);
+    applog_close(&lg);
+    CHECK(applog_sync(&lg) == 0);           /* closed: harmless */
+    CHECK(count_valid_lines(p) == 2);
 }
 
 static void cleanup_dir(void)
 {
     static const char *names[] = {
         "basic.log", "torn.log", "badcrc.log", "garbage.log",
-        "inject.log", "long.log", "rot.log", "rot.log.1",
+        "inject.log", "long.log", "rot.log", "rot.log.1", "sync.log",
     };
     char p[128];
 
@@ -274,6 +297,7 @@ int main(void)
     test_newline_injection();
     test_long_body();
     test_rotation();
+    test_sync();
 
     cleanup_dir();
     if (failures) {

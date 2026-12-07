@@ -136,6 +136,7 @@ This section was written while our MPU-6050 boards were defective, so it covers 
 - Each dequeue waits at most 1 s (`poll`). A timeout is a stall. 5 consecutive stalls close the device, report `CAM_ABSENT op=stall`, and reopen it immediately.
 - Unplug (`ENODEV`/`EIO`/`ENOENT`/`ENXIO`/`EBUSY`, or `POLLERR`) closes the device, logs `CAM_ABSENT` once, and retries every 5 s. Failed retries are counted in `CAM_SUMMARY`, not logged one by one. Reconnecting logs `CAM_RECONNECTED down_ms=…`.
 - A wrong device or unsupported format is `CAM_FATAL`: the process exits 1.
+- **Priority:** `cam_proc` sets itself to nice 5 at start-up (M2 diagram: `SCHED_OTHER`, nice 5), so under CPU load image work gives way to hub and `imu_proc`. Lowering priority needs no privilege; `CAM_START` reports the nice value read back, and a failure is logged as `CAM_NICE_FAILED` (the camera still runs).
 
 ### Log format
 One record per line:
@@ -146,6 +147,7 @@ One record per line:
 
 - The CRC-32 (IEEE, lowercase hex) covers every byte before ` *`. Records are at most 512 bytes; an oversized body is replaced by `truncated=1`. CR/LF in values become `_`.
 - Each record goes out in one `write()` on an `O_APPEND` fd. A failed write is truncated back out of the file.
+- **Batched sync** (M2: "fsync batched"): hub calls `fdatasync` on the log every **10 s** if anything was written (team decision), and **at once** after `HUB_MODE`, `DISK_WARN`, `THERMAL_WARN` and supervisor restart/watchdog records. So a power cut loses at most about 10 s of other records, and the torn-line repair handles a half-written last line. A rotated file is synced before it is closed; failures are counted (`sync_failures` in hub's `HEALTH`).
 - On open, an unterminated tail is dropped, then the final complete line is dropped if its CRC fails. A `LOG_TORN_REPAIRED bytes=N` record follows.
 - Events: `CAM_START`, `CAM_OPEN`, `CAM_FORMAT_MISMATCH`, `CAM_SUMMARY` (capture stats plus `mk_frames`, `mk_found`, `mk_none`, `mk_skip`, `cva_deg`, `cva_conf`), `CAM_STALL`, `CAM_ABSENT`, `CAM_RECONNECTED`, `CAM_FATAL`, `CAM_STOP`, `HEALTH` (hourly: uptime, RSS, totals), `LOG_TORN_REPAIRED`, `LOG_ROTATED`.
 
@@ -231,7 +233,7 @@ hub writes `posture.log` (`--log` overrides) with `applog.c`. Sensor events keep
 - `HUB_CLIENT source=imu|cam state=connected|disconnected reason=eof|replaced|recv_error`.
 - `HUB_MODE from=… to=… imu=<why> cam=<why>`, only on change. `<why>` is `ok`, `disconnected`, `no_data`, `stale`, a status (`ABSENT`, `NO_MARKERS`) or `no_cva`. This is the failure table's `-> DEGRADED(...)`.
 - `HUB_SUMMARY` every minute: mode, and per source its state, messages, rejects and seq gaps. Posture time summaries come with fusion.
-- `HEALTH` hourly: uptime, RSS, mode, mode changes, log write failures.
+- `HEALTH` hourly: uptime, RSS, mode, mode changes, log write failures (extended in Step 5, "Hub periodic checks").
 - `HUB_REJECT` as above.
 
 Hub's event timestamps are when hub wrote them; the sender's own time is in the message header but is not logged.
@@ -270,6 +272,30 @@ SIGTERM or SIGINT → SIGTERM to the sensors; `SIGKILL` to any still running aft
 - Hardening: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, and `RestrictAddressFamilies=AF_UNIX` + `IPAddressDeny=any`, which make the offline requirement enforced rather than just followed.
 - `LimitRTPRIO=80` and `LimitMEMLOCK=64M` (Step 3) let `imu_proc`'s sampler use `SCHED_FIFO` 80 and lock its memory under the service.
 
+### Kill trials (mechanism E evaluation)
+- `make killtrials` (Pi, service running, as the service user) runs `tools/kill_trials.py`, then `tools/kill_analyze.py` on `/var/lib/posture/posture.log` (and `posture.log.1`). Results go to `bench/kills-<date>.csv` and `.txt`.
+- The runner sends `SIGKILL` to `imu_proc`, `cam_proc` and `hub`, 10 each by default, in a random interleaved order from a recorded seed. It records each kill time on `CLOCK_MONOTONIC`, the same clock as the log. It only kills a process with that exact name whose parent is the running supervisor.
+- **Spacing (team decision):** random 65–95 s between kills, and a target is killed only after it has run at least 61 s. The supervisor's backoff resets after 60 s of running, so each trial measures recovery from the 1 s first restart rather than the backoff. About 40 minutes for 30 kills.
+- **Detection:** kill → the supervisor's `SUP_CHILD_EXIT` for that pid (its `mono=` time). Target ≤ 3 s.
+- **Recovery (team decision):** kill → the restarted process doing its job again. Target ≤ 5 s.
+  - `imu_proc`: its first `IMU_OPEN`.
+  - `cam_proc`: its first `CAM_OPEN`, or `CAM_ABSENT` while the camera is unplugged.
+  - `hub`: hub's mode back to what it was before the kill, after its `HUB_START`; `HUB_START` is reported too.
+- A process passes when both targets are met in at least 90 % of its trials (9 of 10). A record not found within 60 s is reported as missing and counts as a miss; nothing is estimated.
+- Only `kill -9` (the design's fault). Hangs (`kill -STOP`) are not part of these trials.
+
+### Unattended evaluation run (`make overnight`)
+- Runs `tools/overnight.sh` as root under `systemd-run` (unit `posture-overnight`), so it keeps going after logout. Follow it with `journalctl -u posture-overnight -f`; `sudo systemctl stop posture-overnight` ends it early.
+- Phases, each with its own time limit; a failed phase is recorded and the next still runs (only a failed build stops the rest):
+  1. **setup:** build and `make test` as the normal user (never as root), `make install`, restart the service, and record the commit, kernel, temperature, disk, memory and camera devices.
+  2. **kill trials** (service running): `KILL_TRIALS` per process, about 40 minutes for 10.
+  3. **jitter benchmark** (service stopped): four configurations of `BENCH_SECS`, about 2 hours.
+  4. **resources** (freshly restarted service): `tools/resmon.py` samples CPU % and RSS of each process and the SoC temperature every minute for `RES_MIN` minutes (default 180).
+  5. **report:** `bench/overnight-<date>/overnight-summary.md` with each phase's status and results, plus the raw outputs, the `posture.log` lines from the run and the service journal.
+- The service is always started again at the end, also after an early stop.
+- **Resource analysis (team decision):** per process, mean RSS over the 10 minutes after a 10-minute warm-up vs the mean over the last 10 minutes; target under 5 % growth when that span is at least 2 hours. Restarts (pid changes) are counted, and growth then uses the latest pid only. Temperature target: peak under 80 °C. CPU % is mean and max (100 % = one core).
+- Nothing physical is tested: unplugging, posture sessions and camera runs need people. While the camera is unplugged the report says so (camera devices are listed at the start).
+
 ## Step 3: SCHED_FIFO sampler and the jitter benchmark (mechanism C)
 
 ### Threads in imu_proc
@@ -296,3 +322,98 @@ Shared by `rt_stats.c` (live) and `tools/jitter_stats.py` (benchmark files):
 - `tools/jitterbench.sh` (run by `make jitterbench`, on the Pi, as root via sudo so both schedulers run with the same privileges, service stopped so nothing else uses the I2C bus) runs four configurations of `BENCH_SECS` (default 1800 s) each: default scheduler and FIFO, idle and under `stress-ng --cpu 4 --io 2 --vm 1 --vm-bytes 256M`, then prints the comparison with `tools/jitter_stats.py`.
 - **Deviation:** the design's load is camera + `stress-ng`. While the camera is unplugged the load is `stress-ng` only; the loaded runs are to be repeated with the camera.
 - No CPU pinning (team decision); a pinned FIFO run is optional extra evidence.
+
+## Step 5 (part): hub periodic checks
+
+From the M2 failure table and storage section; buzzer alerts are not part of this.
+
+### Disk (at start-up and hourly)
+- `statvfs` on the folder holding the log (`/var/lib/posture` under the service): free % and free MB available to unprivileged users.
+- **Below 10 % free** (M2): hub deletes **only its own rotated log** (`posture.log.1`), logs `DISK_WARN dir= free_pct= free_mb= warn_pct= deleted=posture.log.1|none summaries=suspended`, and **suspends the optional summaries**: it stops writing `HUB_SUMMARY`, `IMU_SUMMARY` and `CAM_SUMMARY` (counted as `suppressed_1h`). Everything else is still written: `HEALTH`, mode changes, ABSENT/reconnect events, supervisor events, warnings. While still below 10 %, each check warns again.
+- **Back at 15 % or more** (team decision; the gap stops it flipping): `DISK_OK ... summaries=resumed`.
+- With the log capped at 5 MiB plus one rotated copy, hub's own files cannot fill the disk; if the disk is full, something else filled it, and hub warns but never deletes other files (team decision).
+
+### Temperature (at start-up and hourly)
+- `/sys/class/thermal/thermal_zone0/temp`, and the firmware's throttle flags from `/sys/devices/platform/soc/soc:firmware/get_throttled` when readable.
+- **Above 80 °C** (M2): `THERMAL_WARN temp_c= warn_c= throttled=`, logged only; nothing is throttled or shut down (M2).
+
+### Hourly HEALTH records (liveness, RSS, event counts)
+- **hub:** uptime, RSS, mode, mode changes, imu/cam/sup state, `disk_free_pct`, `temp_c`, `throttled`, `summaries=on|suspended`, and for the past hour `events_1h`, `absent_1h` (`*_ABSENT`), `restarts_1h` (`SUP_RESTART`), `watchdog_1h` (`SUP_WATCHDOG`), `suppressed_1h`; total rejects and gaps; log write failures.
+- **supervisor** (new): uptime, RSS, restarts per child (hub/imu/cam), dropped queued events, watchdog on/off.
+- **imu_proc, cam_proc:** their own hourly `HEALTH` (RSS and totals), as before.
+- Per-minute CPU % and RSS per process are measured by `tools/resmon.py` during evaluation runs (`make overnight`), not written to the production log (team decision: about 6,000 extra lines a day).
+
+### Testing options
+`hub --health-s N --disk-warn-pct P --thermal-warn-c C` and `supervisor --health-s N` change the period and thresholds for tests by hand (e.g. `--disk-warn-pct 99` forces a disk warning). The service uses the defaults. `HUB_START` reports the values in use.
+
+## Filter workbench (record on the Pi, replay offline)
+
+Supports the student-written complementary filter: record real IMU motion once, then run `src/imu_proc/imu_filter.c` over the recording as often as needed, without the sensor. The workbench computes no angle of its own.
+
+### Recording (`imu_proc --record`)
+- `./build/imu_proc --record rec/NAME.csv [--record-secs N] [--record-label TEXT]`, by hand on the Pi with the service stopped (so only one program reads the sensor). `rec/` is ignored by git: recordings are the team's data.
+- Written by the main thread as it drains the ring (the SCHED_FIFO sampler is unchanged), flushed every 20 ms; about 6 KB/s.
+- Format: header comments, then `t_ns,ax,ay,az,temp,gx,gy,gz` rows: `t_ns` is `CLOCK_MONOTONIC` when the read finished (the time the live filter's dt comes from), the rest **raw** MPU-6050 counts (exact; scaled at replay with `mpu_scale()`).
+- Events in order as comment lines: `# open mono=…` when the sensor is (re)opened and `# absent mono=…` when it is lost.
+- **Labels:** while recording from a terminal, a typed line + Enter is stored as `# label mono=… text` (e.g. "tilt forward 30"). Not when stdin isn't a terminal.
+
+### Replay (`build/filter_replay REC.csv [OUT.csv]`)
+- Built by `make` / `make replay`; runs on the Pi or in WSL. Uses the same `imu_filter.c` and the same dt rule as `imu_proc`: dt is the time since the previous sample, and **0 for the first sample and the first after each `# open` or `# absent`**.
+- Output CSV: `t_s,dt_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,valid,pitch_deg,label` (t relative to the first sample; `pitch_deg` empty while the filter says invalid; `label` = latest label, commas made `;`). The first line marks the output as a **REPLAY**.
+- Malformed, out-of-range or out-of-order data lines are counted and skipped, never guessed; the count and the first line number are printed.
+- Results from recordings must be labeled replay wherever they are used as evidence (CLAUDE.md).
+
+### Fixtures
+`tools/make_imu_fixtures.py` writes SYNTHETIC recordings to `tests/fixtures/` (flat and still; a +10 °/s turn about Y with the accelerometer left unchanged, so gyro and accelerometer disagree on purpose; a 30 ms gap and a reconnect). They test the workbench, not posture. `tests/test_imu_replay.c` checks the parser and dt rule with a stand-in filter.
+
+## Posture tolerance settings and the fusion seam
+
+What counts as good or bad posture is set by numbers in a text file, not in code, so the team can change them on the running Pi. The rule that uses them is the student-written fusion state machine (`src/hub/fusion.c`, Maeve), which Claude does not write (CLAUDE.md section 1).
+
+### The settings file (`/etc/posture/posture.conf`)
+- Shipped as `deploy/posture.conf`; `sudo make install` copies it only if `/etc/posture/posture.conf` doesn't exist yet, so live edits survive reinstalls.
+- One `name = value` per line, `#` comments. `unset` (or nothing) leaves a setting unset. Angles are degrees of deviation from the calibrated upright baseline, in the bad direction; times are seconds.
+- Checked by `src/hub/posture_params.c`: unknown names (typos), repeated names, non-numbers and values outside a setting's range are errors, and each "good again" angle must not be above its "bad" angle. A file with any error is rejected as a whole and the previous settings stay in force.
+- All angle thresholds start unset: the M2 design gives none (CLAUDE.md section 8). `slouch_dwell_s = 5` comes from the design's 5 s hysteresis.
+
+| Setting | Range | Meaning (as used by fusion.c) |
+|---|---|---|
+| `calib_hold_s` | 1-60 s | sitting upright this long sets the baseline |
+| `slouch_on_deg` / `slouch_off_deg` | 0-90° | pitch deviation that counts as bad / as good again (off ≤ on) |
+| `cva_on_deg` / `cva_off_deg` | 0-90° | camera CVA deviation, same idea |
+| `min_cva_confidence` | 0-1 | CVA readings below this are ignored |
+| `slouch_dwell_s` / `good_dwell_s` | 0-120 s | bad this long before SLOUCH / good this long before GOOD |
+| `imu_only_slouch_on_deg`, `_off_deg`, `_dwell_s` | as above | stricter values in DEGRADED(imu-only) |
+| `cam_only_cva_on_deg`, `_off_deg`, `cam_only_slouch_dwell_s` | as above | stricter values in DEGRADED(cam-only) |
+
+Adding a setting: a field in `struct posture_params` and one row in `posture_param_defs[]` (`posture_params.c`); parsing, range checks, logging and reloads then cover it.
+
+### Live reload in hub
+- On every 1 Hz tick hub checks the file's identity (inode, size, modification time). When the file was saved, it is re-read: about a second after saving, the new values are in force. `SIGHUP` to hub forces a reload. The systemd unit and supervisor are unchanged.
+- Log records: `CONFIG_LOADED` and `CONFIG_VALUES` (all settings) at start-up, `CONFIG_CHANGED version=N changed=K name=old->new ...` on each successful reload, `CONFIG_REJECTED reason=...` (names the line) or `CONFIG_MISSING` otherwise, with `keeping=previous|none`. Every `POSTURE` record carries the `config_version` in force, so each test result can be tied to its settings.
+
+### Fusion seam (`src/hub/fusion.h`, `fusion.c`)
+- hub calls `fusion_step()` once per tick with: hub's sensor mode; `imu_usable` and `cam_usable` (connected, fresh within 2 s, status OK; camera with a valid CVA); the latest pitch and its `pitch_valid` flag; the latest CVA and confidence; the current settings and their version. Values of an unusable sensor are not passed.
+- It returns `GOOD`, `SLOUCH`, `AWAY` or `UNKNOWN` (no decision: not calibrated, settings unset, no usable sensor) plus an optional short note. Everything it needs to remember (baseline, timers, current state) lives in `struct fusion_state`, which the team defines.
+- hub logs `POSTURE from=... to=... mode=... pitch_deg=... cva_deg=... config_version=... note=...` on each change (synced to disk at once), and `HUB_SUMMARY` adds `posture=` and seconds spent in each posture since hub started (the design's upright/slouched durations). An out-of-range return is logged once as `FUSION_ERROR` and treated as UNKNOWN.
+- Until fusion.c is written it returns UNKNOWN with the note "fusion not written yet"; no alerts depend on it yet.
+
+### Posture workbench (offline, labeled REPLAY)
+Raw recordings first: `python3 tools/imu_segments.py REC.csv [--ref LABEL]` gives per-label means and SDs of the raw accelerometer (g) and gyro (deg/s) readings and how each accelerometer axis moved from a reference hold. It computes no angle; it is for Phase A (gyro bias and noise) and Phase B (which axis and sign is pitch), and works before the filter exists.
+
+1. `imu_proc --record` a session on the Pi (service stopped), typing labels as the person changes posture.
+2. `build/filter_replay REC.csv FILT.csv`: the student filter over the recording.
+3. `python3 tools/posture_eval.py pitch FILT.csv`: pitch p5/p50/p95 and drift per labeled hold, the evidence for choosing thresholds.
+4. `build/fusion_replay --config posture.conf [--set slouch_on_deg=10] FILT.csv FUS.csv`: the student fusion at a simulated 1 Hz tick, DEGRADED(imu-only) because recordings hold no camera data.
+5. `python3 tools/posture_eval.py score FUS.csv`: confusion matrix per 1 s tick, detection and false-positive rates (denominators include UNKNOWN ticks).
+
+Label convention: the first word is the truth class, `GOOD`, `SLOUCH` or `AWAY`; any other first word (e.g. `IGNORE reach`) is not scored. The first 5 s after each label change are left out of both reports (`--skip`).
+
+### IMU mounting (team decision, 2026-12-06)
+The MPU-6050 sits at the base of the neck, centered over C7/T1 just below the collar line, rather than lower on the upper back, so chair backs don't knock it. Taped to skin or to a snug collar, board orientation marked and kept the same at every mount, cable routed down the back with slack so head turns don't pull it. Expected effect: looking down (phone, keyboard) changes the pitch more than with a mid-back mount, so how that posture is labeled matters (decision pending).
+
+### Test phases on a person (plan, 2026-12-06)
+- **A. Bench (no person):** still for 5 min (gyro bias, noise); held at known angles 0/15/30/45° against a protractor or inclinometer (the only check of the filter against a true angle); shaken at a fixed angle.
+- **B. Mount and axes:** upright, lean forward, recline, lean left and right, 20 s each. The per-label raw accelerometer means show which axis and sign is pitch; the convention is recorded here before the filter's tilt step is written.
+- **C. Scripted sessions (about 15 min, 3 shuffled rounds):** upright, mild slouch, strong slouch, lean forward to type with a straight back, look down at a phone, recline, reach and return, stand and walk away. Cues become labels; an observer's note overrides a cue the subject didn't hold. At least two subjects, remounted between sessions. IMU data only, subjects recorded by ID.
+- **D. Natural work (20-30 min):** observer labels posture changes as they happen; the realistic false-positive test.
