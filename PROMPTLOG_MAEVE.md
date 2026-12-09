@@ -2,7 +2,7 @@
 
 **Tool.** Claude Code (Anthropic), desktop app, working in this repository under `CLAUDE.md`.
 **Session.** One continuous session, `1402ab14-2a4e-4e7c-8000-282cf26d1bf0`, 2026-10-28 to 2026-12-09
-(194 prompts). Raw transcript: see "Transcripts" at the end. Tiffany's episodes are in `PROMPTLOG_TIFFANY.md`.
+(194 prompts). Raw transcript: see "Transcripts" at the end. Tiffany's episodes are in `PROMPTLOG-tiffany.md`.
 **References.** `L<n>` is the line number in the raw `.jsonl` transcript where that message appears, with its UTC
 time, so each episode can be checked against the record. Commit hashes refer to this repository.
 **How this file was written.** Drafted by Claude from the transcript at Maeve's request (2026-12-09). REVIEW BEFORE
