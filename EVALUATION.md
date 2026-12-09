@@ -903,3 +903,14 @@ recorded verdict is resmon's: not met.
 
 **Not covered:** posture accuracy (nobody seated most of the time; 12 posture changes), AWAY (off), the camera's
 OK -> DEGRADED path under an unplug, the throttle flag.
+
+**Soak report regenerated with the fixed tool (2026-12-09, on the Pi, commit 0c21f50).** `soak_report.py
+--self-test` passed. Rerun on the soak's saved files with `--start-utc 2026-12-07T07:52:05 --end-utc
+2026-12-09T07:52:25` (output `bench/soak-20261207-005205/checks-fixed.md`): **exit 0, "Checks: all met"**, 40,613
+records (the hand count of 40,642 also included the setup restart a few seconds before the monotonic window), the
+9 injected kills only, each restarted after 1.00-1.09 s, plus the 10-minute IMU and camera unplugs. This supersedes
+the "4 missed" in `soak-summary.md`. The supervisor RSS result is from `resmon.py`, not `soak_report.py`, and
+stays **not met** (5.28 %) as above.
+
+**Soak verdict:** all soak, fault and unplug checks met over 48.00 h on live sensors; supervisor RSS growth not
+met by resmon's definition (one-time steps in the first 4 hours, then flat); `throttled` unknown.
