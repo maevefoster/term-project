@@ -1,21 +1,25 @@
 # Prompt log
 
+**Submitted prompt logs (6-10 annotated episodes each):** [PROMPTLOG_MAEVE.md](PROMPTLOG_MAEVE.md) and
+[PROMPTLOG_TIFFANY.md](PROMPTLOG_TIFFANY.md). Reflection: [REFLECTION.md](REFLECTION.md). Raw transcripts:
+`transcripts/`. This file is the full running log of Maeve's session that those episodes were drawn from.
+
 AI use on posture-coach, as planned in DESIGN.md ("AI-use plan"). Tool: Claude Code (Anthropic), desktop app, working
 in this repository under the rules in `CLAUDE.md`.
 
-**Coverage.** This log covers Maeve's Claude Code session `1402ab14` (90 prompts, 2026-10-28 to 2026-12-06). Prompts
+**Coverage.** This log covers Maeve's Claude Code session `1402ab14` (2026-10-28 to 2026-12-09). Prompts
 are summarized by phase; each entry says what was asked, what Claude produced, and what we checked or changed.
 Prompts from other sessions (for example Tiffany's) are not included here.
 
-**Full record.** The complete transcript is kept outside the repository (it contains pasted logs and tool output):
-`C:\Users\maeve\Documents\posture-coach-chatlog\` holds the exported session (`session-export-*.zip`) and
-`prompts.md`, every prompt with its timestamp.
+**Full record.** The raw transcript is in `transcripts/` (see its README).
 
-**Boundaries kept.** Following CLAUDE.md section 1, Claude did not write the student-graded algorithms: the
-complementary filter, HSV marker detection, CVA computation and fusion state machine. Where those plug in, Claude
-left empty, documented seams (`src/cam_proc/markers.c` at first, `src/imu_proc/imu_filter.c`). The marker detector
-(`posture_detect.c`) was written by Tiffany. Everything else listed below is infrastructure Claude wrote to our
-specification, which we reviewed, built and tested on the Pi.
+**Boundaries.** Until 2026-12-06, following CLAUDE.md section 1 as then written, Claude did not write the posture
+algorithms: the complementary filter, HSV marker detection, CVA computation and fusion state machine. It left empty,
+documented seams (`src/cam_proc/markers.c` at first, `src/imu_proc/imu_filter.c`). The marker detector
+(`posture_detect.c`) was written by Tiffany. On 2026-12-06 we corrected that rule (it was our misreading of the
+course rules; section 13 below): from then on Claude generated the filter and the fusion state machine at Maeve's
+request, as recorded in sections 13-14. Everything else is infrastructure Claude wrote to our specification, which
+we reviewed, built and tested on the Pi.
 
 **How results were verified.** Claude had no compiler on the development PC, so every build and test result in
 `EVALUATION.md` comes from our runs on the Pi (and `make asan` in WSL). Claude's commits were labeled "unverified"
@@ -204,3 +208,9 @@ until those runs passed.
 - **Asked:** "Yes, fix it." Claude added a UTC window to `soak_report.py` (records and marks) and `soak.sh`
   (excerpt, report, kill analysis, marks), with a self-test of records from an earlier boot. Not yet run on the
   Pi when written.
+- **Asked (same day):** bring the AI-use deliverables up to the course requirements (6-10 annotated episodes with a
+  revised plan, a rejected diff, a hardware debugging loop and a partner review; a one-page REFLECTION.md; raw
+  transcripts), with Maeve's episodes in `PROMPTLOG_MAEVE.md`. Claude drafted `PROMPTLOG_MAEVE.md` (8 episodes,
+  each citing transcript lines) and `REFLECTION.md` from the transcript, both marked for our review, added the
+  transcript to `transcripts/maeve/` with only the email address removed (our choice, as the repository is
+  public), and corrected this file's outdated "Boundaries" paragraph.
