@@ -214,3 +214,6 @@ until those runs passed.
   each citing transcript lines) and `REFLECTION.md` from the transcript, both marked for our review, added the
   transcript to `transcripts/maeve/` with only the email address removed (our choice, as the repository is
   public), and corrected this file's outdated "Boundaries" paragraph.
+- **Asked (same day):** a README that takes a TA from a clean Pi to the running system. Claude wrote `README.md`
+  from the repository (Makefile install, systemd unit, settings, docs/RECORDING.md) and the wiring diagram Maeve
+  supplied (VCC pin 1, SDA pin 3, SCL pin 5, GND pin 6). Not yet followed end to end on a fresh SD card.
