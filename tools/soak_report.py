@@ -34,7 +34,7 @@ the log's clock). The report pairs each ABSENT period with the closest
 mark up to 60 s before its RECONNECTED record.
 
 Usage:
-  python3 tools/soak_report.py --log EXCERPT.log --start MONO --end MONO
+  python3 tools/soak_report.py --log EXCERPT.log --start MONO --end MONO [--start-utc T --end-utc T]
         [--kills kills-1.csv ...] [--marks bench/soak-marks.txt] [--sup-restarts N]
         [--require-faults] [--require-unplugs] > soak-summary-checks.md
   python3 tools/soak_report.py --mark "imu unplug" [--marks-file PATH]
@@ -46,6 +46,7 @@ import argparse
 import csv
 import datetime
 import os
+import re
 import sys
 import time
 
@@ -57,6 +58,7 @@ DEGRADED_TARGET_S = 5.0
 RECOVER_TARGET_S = 10.0
 TEMP_TARGET_C = 80.0
 MARK_WINDOW_S = 60.0
+UTC_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d")   # --start-utc / --end-utc
 UNPLUG_MIN_S = 600.0         # the required unplug length (10 minutes)
 GONE = ("disconnected", "no_data", "stale", "ABSENT")   # hub's words for a missing source
 SENSORS = {"imu": ("IMU_ABSENT", "IMU_RECONNECTED", "imu_proc", "imu"),
@@ -90,8 +92,26 @@ def parse_line(line):
     return {"t": t, "utc": parts[1], "proc": parts[2], "event": parts[3], "kv": kv}
 
 
-def load_events(lines, start, end):
-    out = [e for e in (parse_line(l) for l in lines) if e and start <= e["t"] <= end]
+def in_utc(utc, start_utc, end_utc):
+    """True when a record's UTC time (to the second) is inside the run's UTC
+    window, or when no window is given. ISO texts of the same format compare
+    in time order, so only the first 19 characters (YYYY-MM-DDTHH:MM:SS) are
+    compared.
+
+    Why both windows (2026-12-09 soak): CLOCK_MONOTONIC restarts at every
+    boot, and posture.log keeps records across boots, so a run that starts
+    soon after a reboot shares its monotonic range with records from before
+    the reboot. Selecting by monotonic time alone pulled those older records
+    (earlier sessions, kills and unplugs) into the soak report. The UTC
+    window keeps only this run's records."""
+    if start_utc is None or end_utc is None:
+        return True
+    return start_utc[:19] <= utc[:19] <= end_utc[:19]
+
+
+def load_events(lines, start, end, start_utc=None, end_utc=None):
+    out = [e for e in (parse_line(l) for l in lines)
+           if e and start <= e["t"] <= end and in_utc(e["utc"], start_utc, end_utc)]
     out.sort(key=lambda e: e["t"])
     return out
 
@@ -105,15 +125,17 @@ def load_kills(path):
         return [(int(r["pid"]), r["target"], float(r["kill_mono"])) for r in rows]
 
 
-def load_marks(path):
-    """[(mono, text)] from the --mark file."""
+def load_marks(path, start_utc=None, end_utc=None):
+    """[(mono, text)] from the --mark file; with a UTC window, only the marks
+    made inside it (the marks file also lives across reboots)."""
     out = []
     if not path or not os.path.exists(path):
         return out
     with open(path, errors="replace") as f:
         for line in f:
             parts = line.split(None, 3)
-            if len(parts) == 4 and parts[2] == "MARK":
+            if (len(parts) == 4 and parts[2] == "MARK"
+                    and in_utc(parts[0], start_utc, end_utc)):
                 try:
                     out.append((float(parts[1]), parts[3].strip().lower()))
                 except ValueError:
@@ -480,6 +502,21 @@ def self_test():
     # earlier mode is not claimed, since hub was OK before; it is a miss.
     assert any("cam unplug at 7000: DEGRADED" in m for m in missed), missed
 
+    # A reboot before the run (the 2026-12-09 soak): records from the earlier
+    # boot have monotonic times inside the run's range. Without a UTC window
+    # they count (a supervisor restart, an unplug); with it they are dropped.
+    old = ["2500.000000 2026-12-06T05:00:00.000Z supervisor SUP_START mono=2500.0 pid=9 *0",
+           "2600.000000 2026-12-06T05:01:40.000Z cam_proc CAM_ABSENT errno=19 *0"]
+    _, missed = report(load_events(L2 + old, 1000, 8300), 1000, 8300, kills, marks)
+    assert any("supervisor itself restarted" in m for m in missed), missed
+    ev3 = load_events(L2 + old, 1000, 8300, "2026-12-07T00:00:00", "2026-12-07T23:59:59")
+    assert len(ev3) == len(load_events(L2, 1000, 8300)), (len(ev3), len(L2))
+    _, missed = report(ev3, 1000, 8300, kills, marks, require_faults=True)
+    assert missed == [], missed
+    assert in_utc("2026-12-07T07:52:25.999Z", "2026-12-07T07:52:05", "2026-12-07T07:52:25")
+    assert not in_utc("2026-12-07T07:52:04.999Z", "2026-12-07T07:52:05", "2026-12-07T07:52:25")
+    assert in_utc("anything", None, None)
+
     # Parsing details: mono= wins, '*crc' ignored, junk lines skipped.
     e = parse_line("12.5 2026-12-07T00:00:00.000Z supervisor SUP_RESTART mono=11.0 child=hub *abc")
     assert e["t"] == 11.0 and e["kv"] == {"mono": "11.0", "child": "hub"}, e
@@ -489,6 +526,11 @@ def self_test():
         mp = os.path.join(d_, "sub", "marks.txt")
         mark("imu unplug", mp)
         m = load_marks(mp)
+        assert len(m) == 1 and m[0][1] == "imu unplug", m
+        with open(mp, "a") as f:                    # a mark from an earlier boot
+            f.write("2020-01-01T00:00:00.000Z 5.000 MARK cam unplug\n")
+        assert len(load_marks(mp)) == 2
+        m = load_marks(mp, "2021-01-01T00:00:00", "2999-01-01T00:00:00")
         assert len(m) == 1 and m[0][1] == "imu unplug", m
         kp = os.path.join(d_, "kills.csv")
         with open(kp, "w") as f:
@@ -504,6 +546,9 @@ def main(argv):
     ap.add_argument("--log")
     ap.add_argument("--start", type=float)
     ap.add_argument("--end", type=float)
+    ap.add_argument("--start-utc", help="run start, UTC (YYYY-MM-DDTHH:MM:SS); with --end-utc "
+                                        "keeps only this run's records (see in_utc)")
+    ap.add_argument("--end-utc")
     ap.add_argument("--kills", nargs="*", default=[], help="kill_trials CSVs (one per fault round)")
     ap.add_argument("--marks", default=DEFAULT_MARKS)
     ap.add_argument("--sup-restarts", type=int, default=0)
@@ -519,14 +564,27 @@ def main(argv):
         return mark(a.mark.strip(), a.marks_file)
     if not a.log or a.start is None or a.end is None:
         ap.error("--log, --start and --end are required (or --mark / --self-test)")
+    if (a.start_utc is None) != (a.end_utc is None):
+        ap.error("give both --start-utc and --end-utc, or neither")
+    for v in (a.start_utc, a.end_utc):
+        if v is not None and not UTC_RE.match(v):
+            ap.error(f"'{v}' is not a UTC time like 2026-12-07T07:52:05")
     with open(a.log, errors="replace") as f:
-        events = load_events(f, a.start, a.end)
+        events = load_events(f, a.start, a.end, a.start_utc, a.end_utc)
+    marks = [m for m in load_marks(a.marks, a.start_utc, a.end_utc)
+             if a.start - 120 <= m[0] <= a.end]
     lines, missed = report(events, a.start, a.end, [k for p in a.kills for k in load_kills(p)],
-                           [m for m in load_marks(a.marks) if a.start - 120 <= m[0] <= a.end],
-                           a.sup_restarts, a.require_faults, a.require_unplugs)
+                           marks, a.sup_restarts, a.require_faults, a.require_unplugs)
     print("**Checks: " + ("all met.**" if not missed else f"{len(missed)} missed.**"))
     for m in missed:
         print(f"- MISSED: {m}")
+    print()
+    if a.start_utc:
+        print(f"Records and marks limited to UTC {a.start_utc[:19]}Z to {a.end_utc[:19]}Z "
+              "(this boot's run only).")
+    else:
+        print("No UTC window given: records are selected by CLOCK_MONOTONIC only, so a run "
+              "soon after a reboot can include records from before it.")
     print()
     print("\n".join(lines))
     return 1 if missed else 0

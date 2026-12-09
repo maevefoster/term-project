@@ -866,3 +866,51 @@ decision, 2026-12-07): stepping away shows DEGRADED, not AWAY.
   `CAM_RECONNECTED`, so neither matched (the report only looks for a mark before the event). The camera
   recovery time overlaps the hub kill at 111756.842, so it isn't a clean replug measurement.
 - *For the soak:* type the mark command first and press Enter at the moment the cable comes out or goes in.
+
+## 48-hour soak (2026-12-07 07:52Z to 2026-12-09 07:52Z, live sensors, not replay)
+
+Run `soak-20261207-005205` (`make soak` at commit 0e176f6, local times in the folder name), 48.00 h, planned
+faults at minutes 120, 1440 and 2400 all done, two 10-minute unplugs done by hand with marks. The Pi had been
+rebooted just before (`up 1 min`), so CLOCK_MONOTONIC restarted near 0. The service is enabled at boot.
+
+**The generated report says "4 missed", but it is wrong: tool defect.** `soak_report.py` selects log records by
+CLOCK_MONOTONIC only, and `/var/lib/posture/posture.log` still held records from the previous boot (2026-12-05 and
+-06) whose monotonic times fall inside 73-172873 s. The four "missed" checks (supervisor restarted, 49 child
+stops, "cam unplug at 556" with 15 restarts, "imu unplug at 111660") all come from those older records (our
+F1/F2 sessions, installs, the 12-06 kill trials and the unplug rehearsal). The results below were recomputed by
+Claude from the same `posture-excerpt.log`, keeping only records with UTC inside the soak window (40,642 records);
+`soak_report.py` needs a fix before its verdict can be used.
+
+| Check (CLAUDE.md section 5) | Result | Target | Verdict |
+|---|---|---|---|
+| Unhandled process deaths | 0; only exits: the setup restart (2 stops) and the 9 injected kills | none | met |
+| Supervisor restarts | 0 (`SUP_START` once, at setup; systemd restarts 0) | - | met |
+| Injected `kill -9` (3 rounds × 3 processes) | detect 0.001-0.366 s, recover 1.15-2.03 s; 9/9 | detect <= 3 s, recover <= 5 s | met (3 trials per process, not the 10-trial evaluation) |
+| IMU unplug, 683 s (mark 23:14:56Z) | `IMU_ABSENT` 1.60 s after the mark, hub NO_SENSORS 2.60 s; replug: `IMU_RECONNECTED` 5.50 s, hub back 5.61 s; 0 restarts | DEGRADED <= 5 s, recover <= 10 s, no restarts | met |
+| Camera unplug, 625 s (mark 23:27:02Z) | `CAM_ABSENT` 1.26 s after the mark; replug: `CAM_RECONNECTED` 2.43 s; 0 restarts | as above | met, with a caveat: nobody was in view, so the camera wasn't counting and the mode was already DEGRADED(imu-only); the OK -> DEGRADED change was not exercised |
+| Hourly HEALTH records | supervisor 48, imu_proc 47, cam_proc 46, hub 45 (each restart starts that process's hour again) | hourly | met |
+| Mode stability | 16 `HUB_MODE` changes in 48 h (the 20-min rehearsal before the camera gate had 166) | - | - |
+| Disk / thermal / log | disk free 89.1 %; temperature max 52.6 C, mean 48.9 C; no DISK_WARN, THERMAL_WARN, rotation or torn-line repair; log_failures 0, sync_failures 0, rejects 0 | < 80 C | met |
+| Throttle flag | `throttled=unknown` all run | - | still unknown |
+
+**RSS (`tools/resmon.py`, one sample a minute, 2,878 per process):** hub 0.00 %, imu_proc 0.00 %, cam_proc
+2.93 % (each from its latest pid), **supervisor 5.28 %: NOT met** by resmon's definition (base = mean of the
+first window after warm-up, 1,440 kB; end 1,516 kB). The supervisor's RSS changed only three times: 1,440 ->
+1,508 kB at minute 61 (its first hourly HEALTH record), 1,512 kB at minute 123 (the first kill round), 1,516 kB at
+minute 241, then flat for the remaining 44 hours. Measured from the 2-hour point (1,508 kB) the growth is 0.5 %.
+Which baseline the target means ("no RSS growth > 5 % after 2 hours") is a team decision; until then the
+recorded verdict is resmon's: not met.
+
+**Not covered:** posture accuracy (nobody seated most of the time; 12 posture changes), AWAY (off), the camera's
+OK -> DEGRADED path under an unplug, the throttle flag.
+
+**Soak report regenerated with the fixed tool (2026-12-09, on the Pi, commit 0c21f50).** `soak_report.py
+--self-test` passed. Rerun on the soak's saved files with `--start-utc 2026-12-07T07:52:05 --end-utc
+2026-12-09T07:52:25` (output `bench/soak-20261207-005205/checks-fixed.md`): **exit 0, "Checks: all met"**, 40,613
+records (the hand count of 40,642 also included the setup restart a few seconds before the monotonic window), the
+9 injected kills only, each restarted after 1.00-1.09 s, plus the 10-minute IMU and camera unplugs. This supersedes
+the "4 missed" in `soak-summary.md`. The supervisor RSS result is from `resmon.py`, not `soak_report.py`, and
+stays **not met** (5.28 %) as above.
+
+**Soak verdict:** all soak, fault and unplug checks met over 48.00 h on live sensors; supervisor RSS growth not
+met by resmon's definition (one-time steps in the first 4 hours, then flat); `throttled` unknown.
