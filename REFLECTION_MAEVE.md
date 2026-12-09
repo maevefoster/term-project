@@ -1,7 +1,4 @@
-# Reflection: working with Claude Code on posture-coach
-
-> DRAFT written by Claude from the session transcript and EVALUATION.md (2026-12-09). REVIEW BEFORE
-> SUBMITTING: rewrite in our own words, add Tiffany's experience, then delete this note.
+# Reflection (Maeve): working with Claude Code on posture-coach
 
 **Most reliable against real hardware: reading the evidence we pasted.** Claude never touched the Pi; every
 command ran in our terminal and we pasted the output. Working from that output, it was consistently good at

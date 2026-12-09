@@ -161,7 +161,7 @@ SUBMITTING: the "Annotation" paragraphs are meant to be Maeve's assessment; edit
 - **Fix:** the check now reads a path that doesn't exist (commit 8cfe579). The assertion wasn't weakened; the
   setup was wrong. The full log also showed every C test passing, including the new fusion tests.
 - **Annotation:** this is why every Claude commit was marked "unverified" until the Pi ran it. A second example
-  is in REFLECTION.md: the soak report bug.
+  is in REFLECTION_MAEVE.md: the soak report bug.
 
 ---
 
