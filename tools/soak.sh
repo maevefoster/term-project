@@ -59,6 +59,7 @@ mono() { python3 -c 'import time; print(f"{time.monotonic():.3f}")'; }
 as_user() { runuser -u "$RUN_USER" -- "$@"; }
 log() { echo "soak [$(date +%T)] $*"; }
 START_ISO=$(date --iso-8601=seconds)
+START_UTC=$(date -u +%Y-%m-%dT%H:%M:%S)   # with the monotonic window: this boot's records only
 START_MONO=""
 SETUP_STATUS="not run"
 LIVE_STATUS="not run"
@@ -151,28 +152,35 @@ report() {
     FINISHED=1
     [ -n "$RES_PID" ] && kill "$RES_PID" 2>/dev/null
     systemctl start "$SERVICE" 2>/dev/null || true
-    local end_mono nr_end sup_restarts=0 kills=() checks_rc=1 f
+    local end_mono end_utc nr_end sup_restarts=0 kills=() checks_rc=1 f
     end_mono=$(mono)
+    end_utc=$(date -u +%Y-%m-%dT%H:%M:%S)
     nr_end=$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null)
     if [ -n "$NR_START" ] && [ -n "$nr_end" ]; then sup_restarts=$(( nr_end - NR_START )); fi
     if [ -n "$START_MONO" ]; then
+        # Both windows: CLOCK_MONOTONIC restarts at each boot while posture.log
+        # keeps earlier boots, so the UTC window drops records from before a
+        # reboot (the 2026-12-09 soak report counted them; EVALUATION.md).
         cat "$POSTURE_LOG.1" "$POSTURE_LOG" 2>/dev/null |
-            awk -v a="$START_MONO" -v b="$end_mono" '$1 >= a - 5 && $1 <= b + 5' > "$OUT/posture-excerpt.log"
+            awk -v a="$START_MONO" -v b="$end_mono" -v su="$START_UTC" -v eu="$end_utc" \
+                '$1 >= a - 5 && $1 <= b + 5 && substr($2, 1, 19) >= su && substr($2, 1, 19) <= eu' \
+                > "$OUT/posture-excerpt.log"
         for f in "$OUT"/kills-[0-9]*.csv; do [ -e "$f" ] && kills+=("$f"); done
         local req=(--require-faults)
         [ "$MODE" = soak ] && req+=(--require-unplugs)
         python3 tools/soak_report.py --log "$OUT/posture-excerpt.log" --start "$START_MONO" \
-            --end "$end_mono" --kills "${kills[@]}" --marks "$MARKS" --sup-restarts "$sup_restarts" \
+            --end "$end_mono" --start-utc "$START_UTC" --end-utc "$end_utc" \
+            --kills "${kills[@]}" --marks "$MARKS" --sup-restarts "$sup_restarts" \
             "${req[@]}" > "$OUT/checks.md" 2>&1
         checks_rc=$?
         for f in "${kills[@]}"; do
             echo "== $(basename "$f")"
-            python3 tools/kill_analyze.py "$f" "$POSTURE_LOG" 2>&1
+            python3 tools/kill_analyze.py "$f" "$OUT/posture-excerpt.log" 2>&1   # this run's records only
         done > "$OUT/kills.txt"
         [ -s "$OUT/resources.csv" ] &&
             python3 tools/resmon.py --analyze "$OUT/resources.csv" > "$OUT/resources.txt" 2>&1
-        [ -s "$MARKS" ] && awk -v a="$START_MONO" -v b="$end_mono" '$2 >= a - 120 && $2 <= b' "$MARKS" \
-            > "$OUT/marks.txt"
+        [ -s "$MARKS" ] && awk -v su="$START_UTC" -v eu="$end_utc" \
+            'substr($1, 1, 19) >= su && substr($1, 1, 19) <= eu' "$MARKS" > "$OUT/marks.txt"
     fi
     journalctl -u "$SERVICE" --since "$START_ISO" --no-pager > "$OUT/journal.txt" 2>&1 || true
     local verdict="ok: every check met"

@@ -195,3 +195,12 @@ until those runs passed.
   AND gate). Claude set them in `deploy/posture.conf` and recorded the decision and evidence in DESIGN.md item 8.
 - **F2 (same day):** second sitter, scored by REPLAY; we kept 7/4 and 12/8 (no sweep). Claude recorded the results, the decision and the per-hold analysis in
   EVALUATION.md.
+
+## 15. 48-hour soak and the report fix (2026-12-09)
+
+- **Soak:** Claude recomputed the soak checks from the run's own records after finding that `soak_report.py`
+  mixed in records from before a reboot, and wrote the results (including the missed supervisor RSS check) into
+  EVALUATION.md.
+- **Asked:** "Yes, fix it." Claude added a UTC window to `soak_report.py` (records and marks) and `soak.sh`
+  (excerpt, report, kill analysis, marks), with a self-test of records from an earlier boot. Not yet run on the
+  Pi when written.
