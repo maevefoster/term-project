@@ -1,6 +1,32 @@
 # Evaluation
 
+## Summary against the CLAUDE.md section 5 targets (as of 2026-12-09)
+
+One row per required evaluation. Every number is copied from the section named in the last column; read that section for the method, the definitions and the limits. **Live** means live sensors; **REPLAY** means a recorded session played back through the code. Misses are listed as misses.
+
+| Evaluation | Target | Result | Verdict | Section |
+|---|---|---|---|---|
+| C: IMU jitter, 30 min per configuration | FIFO under load: p99 jitter <= 1 ms, no gap > 20 ms, misses < 0.01 % | FIFO 80 under load: p99 jitter 0.170 ms, max interval 10.519 ms, 0 gaps, 0 missed. Default scheduler under load: p99 2.284 ms, 2 gaps (worst 20.3 ms), 13398 wake-ups > 1 ms late. Idle: both met. Camera not running (stress-ng only) | met, with a deviation (no camera load) | "Overnight evaluation run", Mechanism C |
+| E: `kill -9` recovery, 10 trials per process | detect <= 3 s, recover <= 5 s in >= 9/10 | hub, cam_proc, imu_proc each 10/10; detection max 0.340 s, recovery max 2.084 s. Three more rounds (9/9) during the soak | met | "Overnight evaluation run", Mechanism E; "48-hour soak" |
+| E: sensor unplug for 10 min | DEGRADED <= 5 s, no restart storm, recovery <= 10 s | IMU (683 s): absent 1.60 s after the mark, back 5.50 s, 0 restarts. Camera (625 s): absent 1.26 s, back 2.43 s, 0 restarts. Caveat: nobody was in view, so the camera's OK to DEGRADED change was not exercised | met, with that caveat | "48-hour soak" |
+| Posture accuracy (IMU, camera, fused) | fused false positives < 5 %, detection >= 85 %, better than either sensor alone | REPLAY, fused OR 7/4: F1 detection 70.2 %, false positives 0.8 %; F2 detection 80.8 %, false positives 0.0 %. IMU only: F1 57.9 %, F2 80.5 %. Camera only: F1 56.6 %, F2 78.1 %. IMU-only C3: 96.0 % and 0.0 % (live recording, scored by replay, one subject). Camera-only margin sessions at 12 degrees: see the natural3 and mae1 sections | detection **missed** on both fused sessions; false positives met; better than either alone met by OR (F2 by a small margin) | "F1", "F2", "Phase C session C3", "natural3", "mae1" |
+| Alert latency | alert <= 5 s after the qualifying check | **Not measured.** The buzzer is deferred, so the alert is the change to SLOUCH logged as a `POSTURE` record (DESIGN.md). Only the 5 s dwell is known from the design | **not done** | none |
+| Resources | no RSS growth > 5 % after 2 hours, temperature < 80 C | 3-hour run: supervisor 4.72 %, cam_proc 2.72 %, others 0.00 %, max 74.0 C. 48-hour soak: supervisor **5.28 % (not met)**, cam_proc 2.93 %, hub and imu_proc 0.00 %, max 52.6 C | RSS **not met** (supervisor, by resmon's definition); temperature met | "Resources: 3 hours", "48-hour soak" |
+| 48-hour soak | 48 consecutive hours, live sensors, hourly records, at least one injected fault, no unhandled death | 48.00 h live; 0 unhandled deaths, 0 supervisor restarts; 9 injected kills and two 10-minute unplugs; hourly `HEALTH` from every process; regenerated report: all checks met. `throttled` stayed unknown | met | "48-hour soak" |
+
+Other evidence in this file, not part of the matrix above:
+- **Camera marker detection:** live color checks (2026-11-05, 2026-11-19), the two-purple-tag detector review (synthetic frames), four-posture CVA recordings, and the color range across three lighting conditions.
+- **Process and IPC checks:** Step 1 (hub and IPC), Step 2 (supervisor and systemd), the 60 s jitter check, the soak rehearsals.
+- **Posture decision data:** Phase B (mount and axes), Phase C session C1, and the GOOD/BAD margin and dwell sessions (natural3, mae1, other margins, re-scored without drink).
+- **Tooling and settings these results fed:** the 12 degree camera margin, `fusion_rule = or` with pitch 7/4, `cam_hold_s = 2`. The decisions are in `DESIGN.md` item 8.
+
+Open items across the whole file: the alert latency measurement; the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository.
+
+Several sections below were written earlier and end with a "Not done" or "Not covered" list. Those lists are kept as written; a line in italics after each one points to where an item was done later.
+
 ## Memory and undefined-behavior checking: where each check runs
+
+*Note (2026-12-09): this table is the 2026-11-05 state. Later `make`, `make test` and `make asan` results are reported per commit in the sections below (for example the F1 rescore at 75eb90c). No run at the final commit is recorded here yet.*
 
 CLAUDE.md section 7 lists `make asan` as part of "done". AddressSanitizer
 cannot start on our Raspberry Pi, so the checks are split across two machines.
@@ -115,6 +141,8 @@ they take, without picking up the background?
 **Not done:** posture accuracy, distance range, and a second lighting condition. The earlier 4-posture CVA run
 (pasted in chat, not saved in the repo) predates this tuning.
 
+*Done later: a second lighting condition ("Marker color range across three lighting conditions"); posture accuracy ("F1", "F2"). Distance range: still not done.*
+
 ## Two-purple-tag detector review (2026-11-19, synthetic frames, not live)
 
 Scratch review of the submitted connected-cluster detector, run on synthetic frames
@@ -163,6 +191,8 @@ computed by hand from the pasted logs; `tools/posture_summary.py` produces the s
 
 **Not done:** IMU pitch alongside the angle, fused/IMU-only/camera-only confusion matrices, definitions of positive and
 negative classes, different people or lighting. This is not the accuracy evaluation.
+
+*Done later: IMU pitch and the IMU-only, camera-only and fused confusion matrices ("F1", "F2"); the class definitions (DESIGN.md item 8); a second person ("mae1"); lighting ("Marker color range across three lighting conditions").*
 
 ## Step 1 hub/IPC checks: IMU unplug and hub restart (2026-12-05, live, IMU only)
 
@@ -222,6 +252,8 @@ Same setup: started by hand, camera disconnected on purpose. All three programs 
 
 **Not done:** mode `OK` and the camera unplug/replug (need the camera), the 10-minute unplug, and a measured
 replug-to-recovery time.
+
+*Done later: the 10-minute unplugs and recovery times ("48-hour soak"); a short camera and IMU unplug rehearsal ("Short unplug rehearsal"). Mode `OK` under an unplug: still not exercised.*
 
 ## Step 2 supervisor and systemd checks (2026-12-05, live, IMU only)
 
@@ -298,6 +330,8 @@ The Ctrl-C stop of a supervisor started by hand was not re-tested (same stop cod
 **Not done:** the 10 random-time kill trials per process with logged kill times, the 10-minute unplug, and anything
 needing the camera.
 
+*Done later: the 10 kill trials per process ("Overnight evaluation run", Mechanism E) and the 10-minute unplugs ("48-hour soak").*
+
 ## Marker color range across three lighting conditions (2026-12-06, live, camera only)
 
 Live runs on the Pi with `cam_debug` (numbers only, no images saved). The three spots: a darker spot, a brighter
@@ -342,6 +376,8 @@ Targets (SCHED_FIFO under load): p99 jitter ≤ 1 ms, no gap > 20 ms, deadline m
   idle, both met them, with FIFO tighter (jitter p99 0.12 vs 0.45 ms, worst interval 10.3 vs 12.5 ms).
 
 **Not done:** the 30-minute runs, the loaded runs with the camera running, and repeat runs.
+
+*Done later: the 30-minute runs ("Overnight evaluation run", Mechanism C). The loaded runs with the camera running: still not done.*
 
 ## Overnight evaluation run: kill trials, 30-minute jitter benchmark, 3-hour resources (2026-12-06, live)
 
@@ -421,6 +457,8 @@ over the last 10 minutes against the mean over minutes 10-20.
 **Not covered by this run:** the 10-minute unplug test, the loaded jitter runs with the camera running, posture
 accuracy, alert latency, and the 48-hour soak.
 
+*Done later: the 10-minute unplugs and the 48-hour soak ("48-hour soak"); posture accuracy ("F1", "F2"). Alert latency and the loaded runs with the camera: still not done.*
+
 ## Phase B mount and axes, and the first live posture check (2026-12-06, IMU only)
 
 **B1 recording (live recording, analyzed offline).** IMU at the base of the neck (C7/T1), chip side toward the
@@ -454,6 +492,8 @@ leaning forward past 10° gave SLOUCH and sitting up straight returned to GOOD; 
 as B1 predicted. Times were observed on the console, not measured from the log.
 
 **Not covered:** labeled scoring (Phase C), alert latency measured from the log, and the camera.
+
+*Done later: labeled scoring ("Phase C session C1", "C3") and the camera in fused sessions ("F1", "F2"). Alert latency: still not done.*
 
 ## Phase C session C1: scripted postures, IMU only (2026-12-06, live recording, scored by replay)
 
@@ -505,6 +545,8 @@ about 16.5°.
 
 **Not covered:** a second session or subject, the camera and fused confusion matrices, AWAY (off), and
 natural-work false positives (Phase D).
+
+*Done later: a second session ("Phase C session C3", chosen thresholds not tuned on it) and the camera and fused confusion matrices ("F1", "F2", two sitters). AWAY (off) and Phase D natural-work false positives: still not done.*
 
 ## Posture margin and dwell: labeled GOOD/BAD activities, camera only (session natural3, live, one person)
 
@@ -567,6 +609,8 @@ of its readings are beyond the margin (not used for the baseline).
 `cva_off_deg` ("good again" angle) and the camera-only DEGRADED values, the 5 s alert-latency measurement with the
 real buzzer path.
 
+*Done later: a second person ("mae1") and IMU and fused results ("F1", "F2"; different sessions and sitters, not these holds). Still not done: a second lighting condition for the margin sessions, `cva_off_deg` (8 is a starting value), the camera-only DEGRADED values, alert latency.*
+
 ## Posture margin and dwell: second person, same protocol (session mae1, live, camera only)
 
 **Live camera, scripted, one person (Maeve), camera only: no IMU, no fusion, not replay.** Same protocol,
@@ -613,6 +657,8 @@ Hold labels are the intended posture, not checked against the camera, which matt
 **Not done:** the same session at other margins for Maeve (10 and 15 deg), IMU and fused results, a third person,
 a second lighting condition and camera side, `cva_off_deg` and the camera-only DEGRADED values, the 5 s
 alert-latency measurement.
+
+*Done later: the same session at 10 and 15 degrees ("mae1 at other margins"), the re-score without drink ("natural3 and mae1 re-scored without the drink holds"), and IMU and fused results ("F1", "F2"). Still not done: a third person, a second lighting condition and camera side, `cva_off_deg`, the camera-only DEGRADED values, alert latency.*
 
 ### mae1 at other margins (same recording, same definitions; 10 and 15 deg re-run)
 
