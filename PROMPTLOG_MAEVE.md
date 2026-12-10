@@ -1,24 +1,3 @@
-# Prompt log: Maeve (Claude Code)
-
-**Tool.** Claude Code (Anthropic), desktop app, working in this repository under `CLAUDE.md`.
-**Session.** One continuous session, `1402ab14-2a4e-4e7c-8000-282cf26d1bf0`, 2026-10-28 to 2026-12-09
-(194 prompts). Raw transcript: see "Transcripts" at the end. Tiffany's episodes are in `PROMPTLOG-tiffany.md`.
-**References.** `L<n>` is the line number in the raw `.jsonl` transcript where that message appears, with its UTC
-time, so each episode can be checked against the record. Commit hashes refer to this repository.
-**How this file was written.** Drafted by Claude from the transcript at Maeve's request (2026-12-09). REVIEW BEFORE
-SUBMITTING: the "Annotation" paragraphs are meant to be Maeve's assessment; edit them, then replace this note.
-
-**Required episode types**
-
-| Requirement | Episode |
-|---|---|
-| Revised plan | 5 (the IMU test plan, revised by us to mount the sensor at the base of the neck) |
-| Rejected diff | 6 (Claude's SSH commands and memory-file write rejected; later, its threshold sweep declined) |
-| Tool-output debugging loop with real hardware evidence | 2, 4 and 7 (main one: 4, the supervisor tests on the Pi) |
-| Review of partner's work | 3 (Tiffany's detector merges) |
-
----
-
 ## 1. ASan fails on the Pi (2026-10-28, L293)
 
 - **Prompt:** we pasted the Pi's failure from `make asan`:
