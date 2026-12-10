@@ -9,7 +9,7 @@ no cloud, no pretrained models, and camera frames never leave RAM.
 Course project for CS 370 by Maeve Foster and Tiffany Chen. Design: [DESIGN.md](DESIGN.md). Measured results:
 [EVALUATION.md](EVALUATION.md). Rules the code follows: [CLAUDE.md](CLAUDE.md). AI use:
 [PROMPTLOG_MAEVE.md](PROMPTLOG_MAEVE.md), [REFLECTION_MAEVE.md](REFLECTION_MAEVE.md), Tiffany's
-[PROMPTLOG-tiffany.md](PROMPTLOG-tiffany.md) and her own reflection, raw transcripts in `transcripts/`.
+[PROMPTLOG-tiffany.md](PROMPTLOG-tiffany.md) and [REFLECTION-tiffany.md](REFLECTION-tiffany.md), raw transcripts in `transcripts/`.
 
 This README takes you from a blank SD card to the running system. Allow about an hour, most of it the OS install
 and the build. Commands are run on the Pi unless a step says otherwise.
