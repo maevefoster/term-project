@@ -172,6 +172,7 @@ test: $(TESTS)
 	@echo "== tools/posture_watch.py --self-test"; python3 tools/posture_watch.py --self-test
 	@echo "== tools/posture_cue.py --self-test"; python3 tools/posture_cue.py --self-test
 	@echo "== tools/soak_report.py --self-test"; python3 tools/soak_report.py --self-test
+	@echo "== tools/alert_latency.py --self-test"; python3 tools/alert_latency.py --self-test
 
 # Specification tests for the purple-only (two purple tags, connected clusters)
 # detector, written before the implementation (tests/test_purple_pair.c).

@@ -10,7 +10,7 @@ One row per required evaluation. Every number is copied from the section named i
 | E: `kill -9` recovery, 10 trials per process | detect <= 3 s, recover <= 5 s in >= 9/10 | hub, cam_proc, imu_proc each 10/10; detection max 0.340 s, recovery max 2.084 s. Three more rounds (9/9) during the soak | met | "Overnight evaluation run", Mechanism E; "48-hour soak" |
 | E: sensor unplug for 10 min | DEGRADED <= 5 s, no restart storm, recovery <= 10 s | IMU (683 s): absent 1.60 s after the mark, back 5.50 s, 0 restarts. Camera (625 s): absent 1.26 s, back 2.43 s, 0 restarts. Caveat: nobody was in view, so the camera's OK to DEGRADED change was not exercised | met, with that caveat | "48-hour soak" |
 | Posture accuracy (IMU, camera, fused) | fused false positives < 5 %, detection >= 85 %, better than either sensor alone | REPLAY, fused OR 7/4: F1 detection 70.2 %, false positives 0.8 %; F2 detection 80.8 %, false positives 0.0 %. IMU only: F1 57.9 %, F2 80.5 %. Camera only: F1 56.6 %, F2 78.1 %. IMU-only C3: 96.0 % and 0.0 % (live recording, scored by replay, one subject). Camera-only margin sessions at 12 degrees: see the natural3 and mae1 sections | detection **missed** on both fused sessions; false positives met; better than either alone met by OR (F2 by a small margin) | "F1", "F2", "Phase C session C3", "natural3", "mae1" |
-| Alert latency | alert <= 5 s after the qualifying check | **Not measured.** The buzzer is deferred, so the alert is the change to SLOUCH logged as a `POSTURE` record (DESIGN.md). Only the 5 s dwell is known from the design | **not done** | none |
+| Alert latency | alert <= 5 s after the qualifying check | REPLAY of F1 and F2 (alert = change to SLOUCH): first bad tick -> SLOUCH 4.00 s in all 14 measured holds (the dwell); cue -> SLOUCH median 7.00 s (F1) and 7.08 s (F2), 1 of 15 within 5 s. Not measured live | depends on the start timestamp, an open team decision (DESIGN.md known issue 5) | "Alert latency from the F1 and F2 traces" |
 | Resources | no RSS growth > 5 % after 2 hours, temperature < 80 C | 3-hour run: supervisor 4.72 %, cam_proc 2.72 %, others 0.00 %, max 74.0 C. 48-hour soak: supervisor **5.28 % (not met)**, cam_proc 2.93 %, hub and imu_proc 0.00 %, max 52.6 C | RSS **not met** (supervisor, by resmon's definition); temperature met | "Resources: 3 hours", "48-hour soak" |
 | 48-hour soak | 48 consecutive hours, live sensors, hourly records, at least one injected fault, no unhandled death | 48.00 h live; 0 unhandled deaths, 0 supervisor restarts; 9 injected kills and two 10-minute unplugs; hourly `HEALTH` from every process; regenerated report: all checks met. `throttled` stayed unknown | met | "48-hour soak" |
 
@@ -20,7 +20,7 @@ Other evidence in this file, not part of the matrix above:
 - **Posture decision data:** Phase B (mount and axes), Phase C session C1, and the GOOD/BAD margin and dwell sessions (natural3, mae1, other margins, re-scored without drink).
 - **Tooling and settings these results fed:** the 12 degree camera margin, `fusion_rule = or` with pitch 7/4, `cam_hold_s = 2`. The decisions are in `DESIGN.md` item 8.
 
-Open items across the whole file: the alert latency measurement; the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository.
+Open items across the whole file: a live alert latency measurement and the team's choice of its start timestamp (the replay numbers are in "Alert latency from the F1 and F2 traces"); the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository.
 
 Several sections below were written earlier and end with a "Not done" or "Not covered" list. Those lists are kept as written; a line in italics after each one points to where an item was done later.
 
@@ -888,6 +888,25 @@ must be checked on F1 too (F1's upright holds drifted 5-16 deg in pitch).
 **Decision after F2 (team, 2026-12-07):** keep pitch 7/4 and CVA 12/8 with OR; no lower-threshold sweep. The
 85 % detection target stays **missed** on both fused sessions (F1 70.2 %, F2 80.8 %, REPLAY), with false
 positives met (0.8 % and 0.0 %). The known misses are mild slouches below both thresholds and the 5 s dwell.
+
+## Alert latency from the F1 and F2 traces (REPLAY, measured 2026-12-09)
+
+**REPLAY, not live.** `python3 tools/alert_latency.py FUSION.csv LABELED.csv` on the saved fusion_replay outputs that give the reported F1 and F2 numbers: F1 `f1bb-h-or-7.csv` (OR, pitch 7/4, `cam_hold_s = 2`; scores 70.2 % / 0.8 %) and F2 `f2-FUS-both.csv` (shipped config; scores 80.8 % / 0.0 %), each with its `*_labeled.csv` (from `bench.zip`, not in the repo). The alert is the change to SLOUCH (buzzer deferred). Hub's 1 Hz tick is simulated, so the time to write the `POSTURE` record on the Pi is not included.
+
+Which timestamp starts the measurement is still an open team decision (DESIGN.md known issue 5), so two are reported:
+- **first bad -> SLOUCH:** first tick of the bad run that ended in SLOUCH (fusion note `bad=1 s`) to the SLOUCH tick.
+- **cue -> SLOUCH:** the cue label's CLOCK_MONOTONIC time to the first SLOUCH tick in that hold (includes the person moving).
+
+| Session | SLOUCH holds | Reached SLOUCH | Already SLOUCH at cue | Never SLOUCH | first bad -> SLOUCH | cue -> SLOUCH (median / min / max) | cue -> SLOUCH <= 5 s |
+|---|---|---|---|---|---|---|---|
+| F1 | 12 | 8 | 1 | 3 | 4.00 s in all 7 measured | 7.00 / 1.01 / 11.99 s | 1 of 8 |
+| F2 | 12 | 7 | 4 | 1 | 4.00 s in all 7 measured | 7.08 / 5.46 / 25.53 s | 0 of 7 |
+
+- first bad -> SLOUCH is 4.00 s every time: the 5 s dwell is 5 consecutive bad ticks, the first and fifth 4 s apart. It is the dwell by construction, so under that definition the 5 s target is met in replay, but it only checks the fusion logic.
+- F1: two of the three "never" holds were before the late calibration (state UNKNOWN for all 60 ticks); the third is a mild hold. The 1.01 s phone hold's bad run started 3 s before its cue, at the end of the missed mild hold, so it has no first-bad time.
+- F2: the 25.53 s mild hold stayed under 7 degrees of pitch for most of the hold before the run started; the missed hold is a mild one (see "F2").
+
+**Not covered:** a live measurement on the Pi (cue to the `POSTURE` record in `posture.log`), and the team's choice of definition.
 
 ## Short unplug rehearsal before the soak (2026-12-07, live, `soak.sh` MODE=check, not soak evidence)
 
