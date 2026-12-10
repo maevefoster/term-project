@@ -7,7 +7,9 @@ combines both and shows GOOD or SLOUCH on the console. Four processes (`supervis
 no cloud, no pretrained models, and camera frames never leave RAM.
 
 Course project for CS 370 by Maeve Foster and Tiffany Chen. Design: [DESIGN.md](DESIGN.md). Measured results:
-[EVALUATION.md](EVALUATION.md). Rules the code follows: [CLAUDE.md](CLAUDE.md). AI use:
+[EVALUATION.md](EVALUATION.md) (summary table at the top: the jitter, kill-recovery, unplug and 48-hour soak targets
+were met; fused slouch detection (80.8 % on the second session, target 85 %) and supervisor RSS growth (5.28 %,
+target 5 %) were not; alert latency was measured by replay only). Rules the code follows: [CLAUDE.md](CLAUDE.md). AI use:
 [PROMPTLOG_MAEVE.md](PROMPTLOG_MAEVE.md), [REFLECTION_MAEVE.md](REFLECTION_MAEVE.md), Tiffany's
 [PROMPTLOG-tiffany.md](PROMPTLOG-tiffany.md) and [REFLECTION-tiffany.md](REFLECTION-tiffany.md), raw transcripts in `transcripts/`.
 
@@ -157,7 +159,10 @@ It should say `active (running)` and list four processes: `supervisor`, `hub`, `
    back-angle OR neck-angle, `fusion_rule = or`). Press **`q`** to quit the display; the service keeps running.
 
 The mode line shows which sensors are in use: `OK` (both), `DEGRADED(imu-only)` (no tags seen for 10 s, or no
-camera), `DEGRADED(cam-only)` (no IMU). The display only reads hub's status file; closing it changes nothing.
+camera), `DEGRADED(cam-only)` (no IMU), `NO_SENSORS` (neither sensor usable: no coaching or alerts). There is no
+AWAY mode in this version (it is turned off in the settings), so if you get up and walk away the display shows
+`DEGRADED(imu-only)` once the camera loses the tags. The display only reads hub's status file; closing it changes
+nothing.
 
 ## 9. Optional checks
 
@@ -213,6 +218,7 @@ camera), `DEGRADED(cam-only)` (no IMU). The display only reads hub's status file
 | Display shows `imu=ABSENT` | Same as above; `imu_proc` keeps retrying, so fixing the cable is enough. |
 | Display shows `cam=ABSENT` or `disconnected` | `v4l2-ctl --list-devices` must show the webcam at `/dev/video0` (step 5). |
 | Mode stays `DEGRADED(imu-only)` | The camera doesn't see both tags. Check placement (step 8) or use `cam_debug` (step 9). |
+| Mode shows `NO_SENSORS` | Neither sensor is usable: check both rows above (`imu=ABSENT`, `cam=ABSENT`). |
 | Posture stays `UNKNOWN` | Not calibrated yet: sit still and press `c`. The display's note line says what it is waiting for. |
 | Service not running | `journalctl -u posture-supervisor -n 50 --no-pager` shows why. |
 
