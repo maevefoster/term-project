@@ -22,6 +22,38 @@ Other evidence in this file, not part of the matrix above:
 
 Open items across the whole file: a live alert latency measurement and the team's choice of its start timestamp (the replay numbers are in "Alert latency from the F1 and F2 traces"); the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository.
 
+## Limitations (as of 2026-12-09)
+
+What the results above can and cannot support. Each point is taken from the section named.
+
+**Posture accuracy**
+- *Few people and sessions.* The two team members are the only subjects. The fused results come from two scripted sessions, one sitter each (F1 and F2, about 14 minutes each). The IMU-only sessions C1 and C3 have one subject; the camera-only margin sessions natural3 and mae1 have one person each. Nobody outside the team was tested.
+- *Thresholds chosen on the scored data.* Pitch 7/4 was chosen on C1, so C3 is the only IMU session it was not tuned on. `fusion_rule = or` and the fused pitch 7/4 were chosen from F1 and then scored on F1, so F1's fused numbers are optimistic; F2 was recorded after that choice. The 12 degree camera margin was chosen from natural3 and scored on natural3 and mae1. Dropping the drink holds was decided after seeing the results ("natural3 and mae1 re-scored without the drink holds").
+- *Scripted, not natural work.* All scored sessions are cued 30 s holds of chosen postures. Natural-work false positives (Phase D) were not measured, so the false-positive rates apply to the scripted GOOD holds only.
+- *Replay scoring.* F1, F2, C1 and C3 were recorded live and scored by REPLAY through `fusion.c` and `cam_gate.c`, not by the hub running live. The live hub's decisions were not scored against labels.
+- *One setup.* Other rooms were not tested; one camera placement (about 2 ft, lens at neck level, one side), one neck mount for the IMU. The cable kept the sitter partly in view in the F1 "away" holds. Marker color was checked in three lighting conditions, but the posture sessions used only the usual lighting. Camera distance range was not tested.
+- *Session problems inside the numbers.* F1 calibrated late (50 of its 302 SLOUCH seconds were before calibration, scored as UNKNOWN) and its upright pitch drifted 5.1-15.7 deg. These are counted in the reported rates, not removed.
+- *Small denominators.* About 240-300 scored seconds per class per fused session, in 30 s holds, so one hold moves a rate by several percent. Seconds within a hold are not independent.
+
+**Alert latency**
+- Measured only by REPLAY on F1 and F2 (14 timed holds); it excludes the time to write the `POSTURE` record on the Pi. The start timestamp is an open team decision, and the two choices give opposite verdicts. The buzzer is deferred, so no physical alert was timed.
+
+**Mechanism C (jitter)**
+- The load was `stress-ng` only; the camera was not running, which the design asks for. One 30-minute run per configuration (with 3/3 short trials), on one Pi. The I2C read time changed between nights (about 1.6 ms vs 3.98 ms) and the cause was not found.
+
+**Mechanism E, unplug and soak**
+- Kill trials: 10 per process in the overnight run, plus 3 per process in the soak, all on one Pi.
+- The 10-minute camera unplug in the soak happened with nobody in view, so the camera's OK to DEGRADED change under an unplug was not exercised. Each sensor was unplugged once for 10 minutes.
+- Most of the 48-hour soak had nobody seated (12 posture changes), so it shows the processes stay up, not that coaching works for 48 hours.
+- No power-cut test is recorded in this file; the soak had no torn-line repair to exercise the recovery path. The hub's throttle flag read `unknown` throughout, so throttling is not ruled out (maximum temperature was 74.0 C in the 3-hour run and 52.6 C in the soak).
+
+**Resources**
+- The RSS verdict depends on the baseline: resmon uses the mean of the first window (supervisor 5.28 %, not met). Which baseline the target means is still a team decision.
+
+**Not tested at all:** AWAY (turned off), `cva_off_deg` and the camera-only DEGRADED values (starting values), the camera plus IMU session `natural4`, and a live alert latency measurement.
+
+**Raw evidence:** the CSVs, traces and soak logs are in `bench/` and `rec/`, which git ignores. They are on the Pi and on the team's computers, not in this repository.
+
 Several sections below were written earlier and end with a "Not done" or "Not covered" list. Those lists are kept as written; a line in italics after each one points to where an item was done later.
 
 ## Memory and undefined-behavior checking: where each check runs
