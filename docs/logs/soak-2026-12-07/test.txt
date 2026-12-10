@@ -1,0 +1,77 @@
+== build/test_applog
+test_applog: all checks passed
+== build/test_frame_stats
+test_frame_stats: all checks passed
+== build/test_posture_detect
+test_posture_detect: all checks passed
+== build/test_mpu6050
+test_mpu6050: all checks passed
+== build/test_msg
+test_msg: all checks passed
+== build/test_hub_state
+test_hub_state: all checks passed
+== build/test_ipc
+test_ipc: connected to hub at /tmp/ipc_test.UdiFky/imu.sock
+test_ipc TEST_EV a=7 b=x
+test_ipc TEST_LONG v=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+test_ipc TEST_OVER truncated=1
+test_ipc: lost hub connection: Broken pipe
+test_ipc: all checks passed
+== build/test_sup_policy
+test_sup_policy: all checks passed
+== build/test_heartbeat
+test: ignoring POSTURE_HEARTBEAT_FD=abc (not an fd above stderr)
+test: ignoring POSTURE_HEARTBEAT_FD=1 (not an fd above stderr)
+test: heartbeat fd 999 unusable: Bad file descriptor
+heartbeat: fd 4 write failed: Broken pipe; heartbeats off
+test_heartbeat: all checks passed
+== build/test_purple_pair
+PASS  test_two_purple_tags
+PASS  test_upper_tag_is_ear_even_when_to_the_left
+PASS  test_upper_is_ear_regardless_of_tag_size
+PASS  test_tags_with_different_purple_shades
+PASS  test_single_purple_tag_is_not_enough
+PASS  test_isolated_stray_pixels_are_ignored
+PASS  test_tiny_fragment_is_not_a_tag
+PASS  test_third_sticker_sized_blob_makes_frame_ambiguous
+PASS  test_touching_tags_cannot_be_separated
+PASS  test_tags_too_close_together_are_rejected
+PASS  test_green_and_blue_are_not_markers
+test_purple_pair: 0 of 11 tests failed
+== build/test_posture_selftest
+25 checks, 0 failed
+== build/test_imu_ring
+test_imu_ring: all checks passed
+== build/test_rt_stats
+test_rt_stats: all checks passed
+== build/test_hub_checks
+test_hub_checks: all checks passed
+== build/test_imu_replay
+test_imu_replay: all checks passed
+== build/test_posture_params
+test_posture_params: all checks passed
+== build/test_imu_filter
+test_imu_filter: all checks passed
+== build/test_fusion
+test_fusion: all checks passed
+== build/test_cam_gate
+test_cam_gate: all checks passed
+== build/test_hub_trace
+test_hub_trace: all checks passed
+== tools/jitter_stats.py --self-test
+jitter_stats: self-test passed
+== tools/kill_analyze.py --self-test
+kill_analyze: self-test passed
+== tools/resmon.py --self-test
+resmon: self-test passed
+== tools/posture_eval.py --self-test
+posture_eval: self-test passed
+== tools/imu_segments.py --self-test
+imu_segments: self-test passed
+== tools/posture_watch.py --self-test
+posture_watch: self-test passed
+== tools/posture_cue.py --self-test
+posture_cue: self-test passed
+== tools/soak_report.py --self-test
+marked 'imu unplug' at 2026-12-07T07:52:08.812Z in /tmp/tmpn04adznc/sub/marks.txt
+soak_report: self-test passed

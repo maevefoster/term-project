@@ -1,0 +1,13 @@
+make: Nothing to be done for 'all'.
+install -d -m 755 /usr/local/lib/posture-coach
+install -m 755 build/supervisor build/hub build/imu_proc build/cam_proc /usr/local/lib/posture-coach/
+sed -e 's|@USER@|admin|g' -e 's|@LIBDIR@|/usr/local/lib/posture-coach|g' \
+	deploy/posture-supervisor.service.in > /etc/systemd/system/posture-supervisor.service
+chmod 644 /etc/systemd/system/posture-supervisor.service
+install -d -m 755 /etc/posture
+install: keeping existing /etc/posture/posture.conf (shipped defaults: deploy/posture.conf)
+systemctl daemon-reload
+installed for user admin.
+posture settings: sudo nano /etc/posture/posture.conf (hub reloads it when saved)
+start now and at boot: sudo systemctl enable --now posture-supervisor
+after an update:       sudo systemctl restart posture-supervisor

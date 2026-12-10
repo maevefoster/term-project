@@ -1,0 +1,33 @@
+== kills-1.csv
+# kill_trials seed=1796637139 trials=1 targets=imu_proc,cam_proc,hub gap_s=65-95 supervisor_pid=1896
+trial target    pid    detect_s recover_s  ok   note
+    1 imu_proc   1908   0.001     1.150  DR   
+    2 hub        1907   0.001     2.032  DR    (HUB_START 1.032 s, mode DEGRADED(imu-only))
+    3 cam_proc   1909   0.364     1.774  DR   
+
+per process: detect <= 3 s, recover <= 5 s; target: at least 90 % of trials each
+  imu_proc detect 1/1 (median 0.001 s, max 0.001 s)  recover 1/1 (median 1.150 s, max 1.150 s)  -> met (need 1)
+  hub      detect 1/1 (median 0.001 s, max 0.001 s)  recover 1/1 (median 2.032 s, max 2.032 s)  -> met (need 1)
+  cam_proc detect 1/1 (median 0.364 s, max 0.364 s)  recover 1/1 (median 1.774 s, max 1.774 s)  -> met (need 1)
+== kills-2.csv
+# kill_trials seed=1796716347 trials=1 targets=imu_proc,cam_proc,hub gap_s=65-95 supervisor_pid=1896
+trial target    pid    detect_s recover_s  ok   note
+    1 imu_proc   2755   0.001     1.210  DR   
+    2 hub        2759   0.001     2.015  DR    (HUB_START 1.015 s, mode DEGRADED(imu-only))
+    3 cam_proc   2761   0.340     1.685  DR   
+
+per process: detect <= 3 s, recover <= 5 s; target: at least 90 % of trials each
+  imu_proc detect 1/1 (median 0.001 s, max 0.001 s)  recover 1/1 (median 1.210 s, max 1.210 s)  -> met (need 1)
+  hub      detect 1/1 (median 0.001 s, max 0.001 s)  recover 1/1 (median 2.015 s, max 2.015 s)  -> met (need 1)
+  cam_proc detect 1/1 (median 0.340 s, max 0.340 s)  recover 1/1 (median 1.685 s, max 1.685 s)  -> met (need 1)
+== kills-3.csv
+# kill_trials seed=1796773942 trials=1 targets=imu_proc,cam_proc,hub gap_s=65-95 supervisor_pid=1896
+trial target    pid    detect_s recover_s  ok   note
+    1 hub       11955   0.001     2.016  DR    (HUB_START 1.016 s, mode DEGRADED(imu-only))
+    2 cam_proc  11956   0.366     1.717  DR   
+    3 imu_proc  11951   0.005     1.175  DR   
+
+per process: detect <= 3 s, recover <= 5 s; target: at least 90 % of trials each
+  hub      detect 1/1 (median 0.001 s, max 0.001 s)  recover 1/1 (median 2.016 s, max 2.016 s)  -> met (need 1)
+  cam_proc detect 1/1 (median 0.366 s, max 0.366 s)  recover 1/1 (median 1.717 s, max 1.717 s)  -> met (need 1)
+  imu_proc detect 1/1 (median 0.005 s, max 0.005 s)  recover 1/1 (median 1.175 s, max 1.175 s)  -> met (need 1)

@@ -1,0 +1,5 @@
+# kill_trials seed=1796773942 trials=1 targets=imu_proc,cam_proc,hub gap_s=65-95 supervisor_pid=1896
+trial,target,pid,kill_mono,kill_utc
+1,hub,11955,144153.757202784,2026-12-08T23:53:35.231+00:00
+2,cam_proc,11956,144226.503646991,2026-12-08T23:54:47.977+00:00
+3,imu_proc,11951,144305.820905887,2026-12-08T23:56:07.294+00:00

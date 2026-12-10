@@ -1,0 +1,6 @@
+kill_trials: 3 kills (1 each of imu_proc, cam_proc, hub), seed 1796773942, supervisor pid 1896, about 4 min
+   1 hub      pid  11955 killed at mono 144153.757 (2026-12-08T23:53:35.231+00:00)
+   2 cam_proc pid  11956 killed at mono 144226.504 (2026-12-08T23:54:47.977+00:00)
+   3 imu_proc pid  11951 killed at mono 144305.821 (2026-12-08T23:56:07.294+00:00)
+kill_trials: waiting 20 s for the last recovery to be logged
+kill_trials: wrote /home/admin/Documents/GitHub/term-project/bench/soak-20261207-005205/kills-3.csv

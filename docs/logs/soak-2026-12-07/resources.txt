@@ -1,0 +1,7 @@
+resource run: 48.00 h; RSS growth target < 5 % after 2 h; temperature target < 80 C
+process     samples restarts  cpu mean/max %   rss base -> end kB     growth %  verdict
+supervisor     2878        0    0.04 /   0.07        1440 ->      1516      5.28  NOT met
+hub            2878        3    0.10 /   0.13        1676 ->      1676      0.00  met  (growth from the latest pid only)
+imu_proc       2878        3    0.48 /   0.58        3128 ->      3128      0.00  met  (growth from the latest pid only)
+cam_proc       2878        3    5.29 /   7.35        2324 ->      2392      2.93  met  (growth from the latest pid only)
+temperature: max 52.6 C, mean 48.9 C -> met

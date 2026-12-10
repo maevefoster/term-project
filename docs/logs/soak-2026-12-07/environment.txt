@@ -1,0 +1,38 @@
+== mode soak: 2880 min, faults at minute(s) 120 1440 2400
+== commit
+0e176f6 M3: record short unplug rehearsal (IMU DEGRADED check missed from an early mark; log shows 0.96 s from first failed read)
+== system
+Linux goober-pi 6.18.50+rpt-rpi-v8 #1 SMP PREEMPT Debian 1:6.18.50-1+rpt1 (2026-09-11) aarch64 GNU/Linux
+ 00:52:05 up 1 min,  2 users,  load average: 1.67, 0.51, 0.18
+== service enabled at boot: enabled
+== temperature
+36024
+== disk
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/mmcblk0p2  117G  7.9G  105G   8% /
+/dev/mmcblk0p2  117G  7.9G  105G   8% /
+== memory
+               total        used        free      shared  buff/cache   available
+Mem:            1844         431         731          33         784        1413
+Swap:           1843           0        1843
+== camera devices
+/dev/video0
+/dev/video1
+/dev/video10
+/dev/video11
+/dev/video12
+/dev/video13
+/dev/video14
+/dev/video15
+/dev/video16
+/dev/video18
+/dev/video19
+/dev/video20
+/dev/video21
+/dev/video22
+/dev/video23
+/dev/video31
+== i2c
+/dev/i2c-1
+/dev/i2c-20
+/dev/i2c-21

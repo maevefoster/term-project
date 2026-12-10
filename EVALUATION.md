@@ -20,7 +20,7 @@ Other evidence in this file, not part of the matrix above:
 - **Posture decision data:** Phase B (mount and axes), Phase C session C1, and the GOOD/BAD margin and dwell sessions (natural3, mae1, other margins, re-scored without drink).
 - **Tooling and settings these results fed:** the 12 degree camera margin, `fusion_rule = or` with pitch 7/4, `cam_hold_s = 2`. The decisions are in `DESIGN.md` item 8.
 
-Open items across the whole file: a live alert latency measurement and the team's choice of its start timestamp (the replay numbers are in "Alert latency from the F1 and F2 traces"); the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository.
+Open items across the whole file: a live alert latency measurement and the team's choice of its start timestamp (the replay numbers are in "Alert latency from the F1 and F2 traces"); the combined camera and IMU session `natural4` (not recorded); `cva_off_deg` 8 and the camera-only DEGRADED values (starting values, not measured); jitter with the camera running; AWAY (off); the camera's OK to DEGRADED path under an unplug; the throttle flag; a decision on which baseline the supervisor RSS target means; natural-work false positives (Phase D). The raw files (`bench/`, `rec/`) are ignored by git and live on the Pi and on Maeve's computer, not in this repository; the exception is the 48-hour soak run, copied to `docs/logs/soak-2026-12-07/`.
 
 ## Limitations (as of 2026-12-09)
 
@@ -52,7 +52,7 @@ What the results above can and cannot support. Each point is taken from the sect
 
 **Not tested at all:** AWAY (turned off), `cva_off_deg` and the camera-only DEGRADED values (starting values), the camera plus IMU session `natural4`, and a live alert latency measurement.
 
-**Raw evidence:** the CSVs, traces and soak logs are in `bench/` and `rec/`, which git ignores. They are on the Pi and on the team's computers, not in this repository.
+**Raw evidence:** the CSVs, traces and soak logs are in `bench/` and `rec/`, which git ignores. They are on the Pi and on the team's computers, not in this repository, except the 48-hour soak run (`docs/logs/soak-2026-12-07/`).
 
 Several sections below were written earlier and end with a "Not done" or "Not covered" list. Those lists are kept as written; a line in italics after each one points to where an item was done later.
 
@@ -966,7 +966,8 @@ decision, 2026-12-07): stepping away shows DEGRADED, not AWAY.
 
 ## 48-hour soak (2026-12-07 07:52Z to 2026-12-09 07:52Z, live sensors, not replay)
 
-Run `soak-20261207-005205` (`make soak` at commit 0e176f6, local times in the folder name), 48.00 h, planned
+Run `soak-20261207-005205` (`make soak` at commit 0e176f6, local times in the folder name; the run folder is copied
+in the repository as `docs/logs/soak-2026-12-07/`, without the later `checks-fixed.md`), 48.00 h, planned
 faults at minutes 120, 1440 and 2400 all done, two 10-minute unplugs done by hand with marks. The Pi had been
 rebooted just before (`up 1 min`), so CLOCK_MONOTONIC restarted near 0. The service is enabled at boot.
 
