@@ -38,6 +38,10 @@
 - `/dev/video0` via **V4L2**, **320 × 240 YUYV**, **5 fps**, mmap capture buffers (hardware/configuration to verify).
 - Two colored stickers are located from **student-written HSV detection in C**; compute centroids, confidence/validity, and CVA from the markers. No pretrained inference model; no storage of live frames.
 - On V4L2 `ENODEV`/unplug, report `ABSENT` and retry about **every 5 s**, without crashing. If no markers are detected for **10 s while the IMU still indicates the user is seated**, report a no-markers state and let hub use stricter **IMU-only DEGRADED** behavior. Distinguish this from **AWAY** (no markers **and** large IMU motion).
+- **Changes from the M2 text above (as of 2026-12-09; reasons in `DESIGN.md`, "Changes from the M2 design"):**
+  - *Markers:* two **purple** tags, found as connected clusters; the upper one is the ear. Range hue 248-308, S >= 0.18, V >= 0.35 (`DESIGN.md` items 6, 7, 9). Changing the range is a team decision.
+  - *Frame rate (team decision 2026-11-12):* `cam_proc` requests 5 fps and uses whatever rate the driver grants (logged in `CAM_OPEN` / `CAM_SUMMARY`).
+  - *Freshness and gate:* camera data is fresh for 2 s; a camera gate acquires after 3 s and lets go after 10 s, and hub holds the last valid CVA for 2 s (`cam_hold_s = 2`). The no-markers status is named `NO_MARKERS` ("Freshness and mode", "Camera gate").
 
 ### Hub and buzzer
 
@@ -48,11 +52,15 @@
 - Buzzer GPIO is **GPIO18** through a transistor using `libgpiod` (`/dev/gpiochip0` expected). Verify the chip/line mapping on the Pi before driving it. Log commanded buzzer events; the design explicitly does **not** claim physical speaker/buzzer-failure detection.
 - **Team decision 2026-12-07: OR instead of AND.** With both sensors usable, slouch is pitch bad **OR** CVA bad (`fusion_rule = or`, pitch 7 / 4), chosen from session F1 because the camera can't see a back-only slouch. Recorded as a deviation from M2 in `DESIGN.md` item 8 with the evidence; AND remains available as `fusion_rule = and`. The 5 s hysteresis is unchanged.
 - **Team decision 2026-12-06: buzzer deferred.** For now the alert is the posture change to SLOUCH shown on the console (`tools/posture_watch.py`) and logged as a `POSTURE` record; alert latency is measured to that record. Recorded as a deviation from M2 in `DESIGN.md`. The GPIO18 rules above apply if the buzzer comes back.
+- **AWAY is off (as of 2026-12-09).** `away_motion_dps` and `away_s` are unset, so stepping away shows DEGRADED, not AWAY; it was never tested (the F1 away holds were not an AWAY test). Turning it on needs measured values and a team decision.
+- **`NO_SENSORS` mode:** with neither sensor usable, hub reports `NO_SENSORS` and gives no coaching or alerts (not in M2; `DESIGN.md`, "Freshness and mode").
+- **Posture classes and thresholds (decided, `DESIGN.md` item 8):** two classes, GOOD and BAD, from a sit-tall baseline; leaning in and phone use count as BAD; sideways leans are out of scope. Pitch 7 / 4 deg, CVA 12 / 8 deg (12 deg camera margin), 5 s dwell. `cva_off_deg` 8 and the camera-only DEGRADED values are starting values, not measured.
 
 ## 4. Logging, failure handling, and soak behavior
 
 - Hub appends posture state changes, duration summaries (upright/slouched), and **hourly** liveness/health records including RSS and event counts. Keep verbose per-sample benchmark records separate from indefinite production logging, and control their size.
 - At the **hourly** disk check, free space **below 10%** triggers removal/rotation of oldest retained logs, a warning, and suspension of optional summaries while retaining essential heartbeat records. Set practical size caps and an explicit retention policy; do not pretend the design specifies byte limits.
+- **Log cap (decided, `DESIGN.md` known issue 4):** 64 MiB plus one rotated copy. This is a team choice, not an M2 number.
 - For interrupted writes/power loss, validate final log record length/checksum, discard a torn final line, and continue appending. Document the chosen record framing/checksum before coding.
 - At the **hourly** thermal check, report SoC temperature **above 80 °C**; the M2 design prescribes **logging only**, not automatic throttling or shutdown.
 - Expected fault log events include IMU absent, process exit/restart and watchdog timeout, IMU baseline re-zero, camera absent/no-markers, AWAY/DEGRADED transitions, disk warning, thermal warning, power-loss recovery, and **commanded** buzzer output.
@@ -90,9 +98,12 @@ Replay fixtures are supplemental; **label every replay run explicitly**. The **4
   **Short soak rehearsal:** `make soakcheck`  | **Boundary guard:** `make boundarycheck`  
   **Jitter experiments:** `make jitterbench`  | **Deploy:** `make deploy PI=pi@<host>`
 - **On Pi:** `sudo systemctl restart posture-supervisor`; inspect `journalctl -u posture-supervisor` and `/var/lib/posture/`.
+- **Where checks run:** `make asan` cannot run on the Pi (its 39-bit address space is too small for ASan), so run it in WSL; run `make memcheck` (Valgrind) on the Pi (`EVALUATION.md`, "Memory and undefined-behavior checking").
 - A code change is **done** only after `make`, `make test`, and `make asan` actually pass. Include commands, exit status, meaningful output, and any skipped/unrun Pi-only checks. Do **not** describe an unexecuted command as passing. Additional relevant checks (`boundarycheck`, benchmarks, hardware tests, full soak) must be reported separately.
 - Commit only from a verified green state. Commit message format: `M<n>: <what>`.
 
 ## 8. Open decisions — do not silently resolve
 
 The M2 design does **not** provide numeric posture-angle thresholds, marker color/HSV ranges, exact retry backoff beyond named cases, log retention byte caps, or the precise rule for excluding cooldown/hysteresis time from alert-latency measurement. Propose explicit options and tests, then let the team choose and document them in `DESIGN.md` before implementation.
+
+**Status as of 2026-12-09.** Decided and recorded in `DESIGN.md`: posture thresholds and classes (item 8), the marker color range (items 6, 7, 9), and the log cap (known issue 4). Still open: exact retry backoff beyond the named cases, the alert-latency start timestamp (known issue 5; `EVALUATION.md` reports both choices), the baseline for the supervisor RSS target, `cva_off_deg` and the camera-only DEGRADED values, and the AWAY settings. Results against section 5 are summarized at the top of `EVALUATION.md`, with its Limitations section.
